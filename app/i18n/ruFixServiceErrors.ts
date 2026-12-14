@@ -296,4 +296,41 @@ const de: typeof en = {
   songTitleEmpty: 'Der Titel darf nicht leer sein.',
 };
 
-export const serviceErrorStrings: Record<Language, typeof en> = { en, ru, zh, ja, ko, pt, hu, de };
+const it: typeof en = {
+  failureReason_httpStatus: 'Il servizio ha risposto con lo stato {status}.',
+  failureReason_technical: 'Dettagli tecnici',
+  studioOfflineElapsed: '{seconds} s',
+  trashReadFailed: 'Impossibile leggere il cestino.',
+  trashRestoreFailed: 'Impossibile ripristinare il brano.',
+  trashDeleteFailed: 'Impossibile eliminare definitivamente il brano.',
+  trashEmptyFailed: 'Impossibile svuotare il cestino.',
+  toolDeviceSaveFailed: 'Impossibile salvare la scelta del dispositivo.',
+  foleyGenerateFailed: 'Impossibile avviare la generazione del suono per il video.',
+  coverLookProblemSummary: 'Impossibile ottenere la foto più recente. Per ora le tracce come questa useranno un motivo.',
+  coverNoImageData: 'OpenRouter non ha restituito dati immagine.',
+  recordingSongMissing: 'Impossibile aggiungere la registrazione alla libreria.',
+  recordingFailed: 'Il microfono non ha registrato.',
+  microphoneStatusFailed: 'Impossibile leggere lo stato del microfono.',
+  soundUploadFailed: 'Impossibile importare il file audio.',
+  trainingActionFailed: 'Impossibile avviare l\'addestramento.',
+  trainingInstallFailed: 'Impossibile installare il pacchetto di addestramento.',
+  rvcVoiceReason_offline: 'Impossibile raggiungere il server di download.',
+  nativeRuntimeReason_invalidStart: 'Il servizio non ha confermato l\'avvio dell\'installazione.',
+  modelDownloadStateInvalid: 'Il servizio ha restituito informazioni non valide sul download dei modelli.',
+  agentCliUnknownFailure: 'Il test dell\'assistente CLI non è riuscito.',
+  problemReportReason_unreachable: 'Lo studio non è riuscito a raggiungere l\'hub. Apri il modulo su GitHub.',
+  problemPreviewFailed: 'Impossibile mostrare l\'anteprima della segnalazione.',
+  engineRejectedRequest: 'Il motore ha rifiutato questa richiesta ({status}).',
+  queueChangeFailed: 'Impossibile aggiornare la coda di generazione.',
+  generationStageDetail_steps: '{done}/{total}',
+  generationLostDevice: 'La scheda grafica si è guastata durante questo brano e il motore si è riavviato, quindi il brano è andato perso. Il log del motore è in Impostazioni → Motore locale.',
+  generationEngineUnreachable: 'Il motore ha smesso di rispondere su questo brano.',
+  generationImportFailed: 'Il motore ha finito il brano, ma lo studio non è riuscito ad aggiungerlo alla libreria.',
+  generationSeparatorUnavailable: 'Il separatore di stem non può funzionare su questo computer.',
+  generationEngineRefused: 'Il motore non ha accettato questo brano.',
+  generationNotAudio: 'Il motore ha interrotto il brano invece di salvare silenzio. Prova a generarlo di nuovo.',
+  generationUnsingable: 'La partitura non si può cantare. Prova un altro seed o riduci la forza delle LoRA di composizione.',
+  songTitleEmpty: 'Il titolo non può essere vuoto.',
+};
+
+export const serviceErrorStrings: Record<Language, typeof en> = { en, ru, zh, ja, ko, pt, hu, de, it };

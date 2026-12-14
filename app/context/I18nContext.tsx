@@ -26,6 +26,7 @@ function readLanguage(): Language {
   if (typeof navigator !== 'undefined' && navigator.language?.startsWith('pt')) return 'pt';
   if (typeof navigator !== 'undefined' && /^hu(?:-|$)/i.test(navigator.language)) return 'hu';
   if (typeof navigator !== 'undefined' && /^de(?:-|$)/i.test(navigator.language)) return 'de';
+  if (typeof navigator !== 'undefined' && /^it(?:-|$)/i.test(navigator.language)) return 'it';
   return 'en';
 }
 

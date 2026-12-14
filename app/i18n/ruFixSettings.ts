@@ -124,6 +124,21 @@ export const ruFixSettings: Record<Language, typeof en> = {
     modelRoleCompanion: 'Dekóderkiegészítő',
     modelRoleUnknown: 'Más összetevő',
   },
+  it: {
+    systemResources: 'Risorse',
+    defaultLocalDisplayName: 'Studio locale',
+    engineLocalGguf: 'Modello GGUF locale',
+    engineParakeetLocal: 'Parakeet TDT 0.6B (locale)',
+    engineWhisperLocal: 'Whisper.cpp (locale)',
+    engineAgentCli: '{name} (CLI agente)',
+    rvcUnsupported: 'La sostituzione della voce tramite RVC non funziona su questo computer.',
+    hipUnavailable: 'Il runtime AMD non può essere usato su questo computer.',
+    updateWhyUnknown: 'Lo studio ha modificato questa sua parte in questa versione.',
+    modelRoleBackbone: 'Modello principale',
+    modelRoleDecoder: 'Decoder',
+    modelRoleCompanion: 'Complemento del decoder',
+    modelRoleUnknown: 'Altro componente',
+  },
 };
 
 const AGENT_CLI_SUFFIX = ' (agent CLI)';

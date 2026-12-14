@@ -43,6 +43,7 @@ const labels: Record<string, readonly string[]> = {
   pt: ['Temperatura', createTextStrings.pt.createTopK, 'Duração do trecho do codec (s)', 'Orientação do codec'],
   hu: ['Hőmérséklet', createTextStrings.hu.createTopK, 'Kodekrész hossza (mp)', 'Kodekirányítás'],
   de: ['Temperatur', 'Top-k', 'Codec-Blocklänge (s)', 'Codec-Guidance'],
+  it: ['Temperatura', createTextStrings.it.createTopK, 'Durata del segmento del codec (s)', 'Guida del codec'],
 };
 
 export function heartMuLaOptions(draft: HeartMuLaDraft): HeartMuLaOptions | undefined {
@@ -96,6 +97,7 @@ const installLabels: Record<string, readonly [string, string]> = {
   pt: ['Instalar HeartMuLa', 'Instalando HeartMuLa…'],
   hu: ['HeartMuLa telepítése', 'HeartMuLa telepítése…'],
   de: ['HeartMuLa installieren', 'HeartMuLa wird installiert …'],
+  it: ['Installa HeartMuLa', 'Installazione di HeartMuLa…'],
 };
 
 type LegacyManagedModel = 'heartmula' | 'stable_audio' | 'stable-audio-3-medium' | 'heartmula-3b-q8_0'

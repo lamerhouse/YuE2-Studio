@@ -9,4 +9,5 @@ export const playlistReorderStrings: Record<Language, { up: string; down: string
   ko: { up: '위로', down: '아래로', upLabel: '위로 이동: {title}', downLabel: '아래로 이동: {title}' },
   pt: { up: 'Para cima', down: 'Para baixo', upLabel: 'Mover para cima: {title}', downLabel: 'Mover para baixo: {title}' },
   hu: { up: 'Fel', down: 'Le', upLabel: 'Fel mozgatása: {title}', downLabel: 'Le mozgatása: {title}' },
+  it: { up: 'Su', down: 'Giù', upLabel: 'Sposta su: {title}', downLabel: 'Sposta giù: {title}' },
 };

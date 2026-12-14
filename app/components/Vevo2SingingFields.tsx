@@ -19,6 +19,7 @@ export const vevo2SingingStrings = {
   pt: { voice: 'Referência de voz', melody: 'Referência de melodia (opcional)', choose: 'Escolha na biblioteca', none: 'Sem referência de melodia', empty: 'Importe uma gravação de voz para a biblioteca.', required: 'Digite o texto para cantar e selecione uma referência de voz.' },
   hu: { voice: 'Hangreferencia', melody: 'Dallamreferencia (választható)', choose: 'Válassz a könyvtárból', none: 'Nincs dallamreferencia', empty: 'Importálj egy hangfelvételt a könyvtárba.', required: 'Írd be az eléneklendő szöveget, és válassz hangreferenciát.' },
   de: { voice: 'Stimmreferenz', melody: 'Melodiereferenz (optional)', choose: 'Aus der Bibliothek wählen', none: 'Keine Melodiereferenz', empty: 'Importiere eine Gesangsaufnahme in die Bibliothek.', required: 'Gib einen zu singenden Text ein und wähle eine Stimmreferenz.' },
+  it: { voice: 'Riferimento vocale', melody: 'Riferimento melodico (facoltativo)', choose: 'Scegli dalla libreria', none: 'Nessun riferimento melodico', empty: 'Importa una registrazione vocale nella libreria.', required: 'Inserisci il testo da cantare e scegli un riferimento vocale.' },
 };
 
 const modelStrings = {
@@ -30,6 +31,7 @@ const modelStrings = {
   pt: { folder: 'Pasta dos pesos', set: 'Escolher pasta', reset: 'Usar a pasta do Studio', terms: 'Termos do modelo original', have: 'Já tem os pesos?', failure: 'Não foi possível salvar a pasta do Vevo2.' },
   hu: { folder: 'Súlyok mappája', set: 'Mappa kiválasztása', reset: 'A stúdió mappájának használata', terms: 'Az eredeti modell feltételei', have: 'Már megvannak a súlyok?', failure: 'Nem sikerült menteni a Vevo2 mappáját.' },
   de: { folder: 'Gewichtsordner', set: 'Ordner wählen', reset: 'Studio-Ordner verwenden', terms: 'Bedingungen des Originalmodells', have: 'Hast du die Gewichte schon?', failure: 'Der Vevo2-Ordner konnte nicht gespeichert werden.' },
+  it: { folder: 'Cartella dei pesi', set: 'Scegli cartella', reset: 'Usa la cartella dello Studio', terms: 'Termini del modello originale', have: 'Hai già i pesi?', failure: 'Impossibile salvare la cartella di Vevo2.' },
 };
 
 export function Vevo2ModelDirectory({ directory, licenseUrl, onChanged }: {

@@ -1509,4 +1509,17 @@ export const trainingPanelStrings = {
     needsDriver: 'A tanításhoz legalább {driver} verziójú NVIDIA-illesztőprogram szükséges.',
     downloadDriver: 'Illesztőprogram letöltése',
   },
+  it: {
+    loadFailed: 'Impossibile aprire l\'addestramento.',
+    searchRecordings: 'Cerca registrazioni',
+    clearSearch: 'Cancella ricerca',
+    noSearchResults: 'Nessun risultato',
+    retry: 'Riprova',
+    downloadCancelled: 'Download annullato.',
+    ownBase: 'Il tuo modello base',
+    openFolder: 'Apri cartella',
+    revealFailed: 'Impossibile aprire la cartella.',
+    needsDriver: 'L\'addestramento richiede il driver NVIDIA {driver} o successivo.',
+    downloadDriver: 'Scarica driver',
+  },
 };

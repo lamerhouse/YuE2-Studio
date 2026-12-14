@@ -72,4 +72,12 @@ export const settingsTails: Record<Language, {
     storage: 'Tárhely',
     needsCuda13: 'CUDA 13-at támogató NVIDIA illesztőprogram szükséges.',
   },
+  it: {
+    coverModel: 'Cosa disegna le cover',
+    coverNeedsKey: 'Per disegnare le cover tramite OpenRouter, aggiungi una chiave in Cloud e rete.',
+    coverLoading: 'Caricamento dell\'elenco dei modelli…',
+    ownSet: 'Set personale per ruoli: quantizzazioni, Ruach, il tuo modello',
+    storage: 'Archiviazione',
+    needsCuda13: 'Richiede un driver NVIDIA con CUDA 13.',
+  },
 };

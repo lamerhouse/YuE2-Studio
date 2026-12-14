@@ -274,7 +274,40 @@ const HU: ErrorTexts = {
   not_audio: 'A videokártya nem érvényes hangot számolt ({line}), ezért a motor leállt ahelyett, hogy csendet mentett volna. Készítsd el újra a dalt; egy új futás rendszerint sikerül.',
 };
 
-const BY_LANGUAGE: Record<Language, ErrorTexts> = { en: EN, ru: RU, zh: ZH, ja: JA, ko: KO, pt: PT, hu: HU, de: DE };
+const IT: ErrorTexts = {
+  prompt_too_long: 'Didascalia e testo occupano {tokens} token, oltre il limite del modello di {limit}: accorcia la didascalia o il testo di {over} token.',
+  training_on_card: 'Una LoRA è in addestramento sulla scheda grafica; crea brani quando finisce o viene fermata.',
+  lost_vram: 'La scheda grafica ha esaurito la memoria e il brano è andato perso. Scegli un set di modelli più piccolo (Impostazioni → Modelli) o un brano più breve, e chiudi ciò che usa la scheda.',
+  lost_vram_retried: 'La scheda grafica ha esaurito la memoria su questo brano, e di nuovo quando è stato creato con una cache KV {n}. Scegli un set di modelli più piccolo o un brano più breve, e chiudi tutto ciò che usa la scheda.',
+  lost_ram: 'Il computer ha esaurito la RAM e il brano è andato perso. Chiudi altri programmi o scegli un set di modelli più piccolo in Impostazioni → Modelli.',
+  lost_device: 'La scheda grafica si è guastata durante questo brano ({detail}) e il motore si è riavviato, quindi il brano è andato perso. Il log del motore è in Impostazioni → Motore locale.',
+  lost_device_silent: 'La scheda grafica si è guastata durante questo brano (un errore CUDA o del driver) e il motore si è riavviato, quindi il brano è andato perso. Il log del motore è in Impostazioni → Motore locale.',
+  lost_at_line: 'Il motore si è fermato durante questo brano e si è riavviato, quindi il brano è andato perso; la sua ultima riga era {line}. Il log del motore è in Impostazioni → Motore locale.',
+  lost: 'Il motore si è fermato durante questo brano e si è riavviato, quindi il brano è andato perso. Il log del motore è in Impostazioni → Motore locale.',
+  lost_restarted: 'Il motore è stato riavviato dallo studio mentre questo brano veniva creato, quindi il brano è stato fermato. Crealo di nuovo.',
+  lost_exited: 'Il motore si è bloccato durante questo brano ({meaning}codice di uscita {exit}) e si è riavviato, quindi il brano è andato perso. Il log del motore è in Impostazioni → Motore locale.',
+  lost_exited_at_line: 'Il motore si è bloccato durante questo brano ({meaning}codice di uscita {exit}) e si è riavviato, quindi il brano è andato perso; la sua ultima riga era {line}. Il log del motore è in Impostazioni → Motore locale.',
+  lost_port_set: 'Il motore non ha potuto ascoltare sulla porta {port}, impostata da YUE_ENGINE_PORT, quindi il brano è andato perso: un altro programma la occupa. Chiudi quel programma o imposta un\'altra porta.',
+  lost_port_taken: 'Il motore non ha potuto ascoltare sulla porta {port}, quindi il brano è andato perso: un altro programma ha preso la porta dopo che lo studio l\'aveva scelta. Riavvia lo studio: all\'avvio sceglie una porta libera.',
+  lost_illegal_instruction: 'Il motore si è fermato su un\'istruzione che questo processore non supporta (codice di uscita {exit}) e il brano è andato perso. Segnalacelo allegando il log da Impostazioni → Motore locale.',
+  load_vram: 'La scheda grafica ha esaurito la memoria durante il caricamento dei modelli. Scegli una quantizzazione più piccola in Impostazioni → Modelli o chiudi ciò che usa la scheda.',
+  load_ram: 'Il computer ha esaurito la memoria (RAM) mentre il motore caricava i modelli. Chiudi altri programmi che occupano memoria o scegli una quantizzazione più piccola in Impostazioni → Modelli.',
+  engine_fatal: 'Il motore ha fermato questo brano: {line}',
+  engine_failed: 'Il motore ha fermato questo brano; il motivo è nel suo log in Impostazioni → Motore locale.',
+  engine_unreachable: 'Il motore ha smesso di rispondere su questo brano: {detail}',
+  import_failed: 'Il motore ha finito il brano, ma lo studio non è riuscito ad aggiungerlo alla libreria: {detail}',
+  adapter_missing: 'La LoRA {name} non è installata; aggiungila di nuovo nella pagina LoRA.',
+  vocals_only_no_separator: 'Solo voce richiede il separatore di stem: installalo negli strumenti dello Studio.',
+  separator_unavailable: 'Il separatore di stem non può funzionare su questo computer: {detail}',
+  engine_refused: 'Il motore non ha accettato questo brano: {detail}',
+  context_short: 'Stile, testo e partitura occupano {tokens} dei {context} token del modello, quindi questo brano può durare {can_last} s, ma ne sono stati chiesti {asked}. Accorcia il brano o il suo testo.',
+  score_unsingable: 'La partitura scritta dal modello per il brano {song} non è cantabile ({problem}). Estrai un altro seed.',
+  score_unsingable_adapters: 'La partitura scritta dal modello per il brano {song} non è cantabile ({problem}). Succede con LoRA oltre i loro limiti sulla metà della partitura: abbassane l\'intensità o estrai un altro seed.',
+  score_unsingable_strength: 'Impossibile scrivere la partitura: l\'intensità della LoRA su Composizione è {strength}. Prova 1.0.',
+  not_audio: 'La scheda grafica ha calcolato qualcosa che non è suono su questo brano ({line}), quindi il motore l\'ha fermato invece di scrivere silenzio. Crea di nuovo il brano: di solito un nuovo tentativo riesce.',
+};
+
+const BY_LANGUAGE: Record<Language, ErrorTexts> = { en: EN, ru: RU, zh: ZH, ja: JA, ko: KO, pt: PT, hu: HU, de: DE, it: IT };
 
 const SUMMARY_KEYS = {
   lost_device: 'generationLostDevice',
@@ -356,6 +389,16 @@ const EXIT_MEANINGS: Record<Language, Record<string, string>> = {
     corrupted_memory: 'ein Absturz: beschädigter Speicher, ',
     library: 'eine Bibliothek der Engine wurde nicht geladen, ',
     out_of_memory: 'dem Computer ging der Speicher aus, ',
+    none: '',
+  },
+  it: {
+    access_violation: 'un arresto anomalo: violazione di accesso, ',
+    illegal_instruction: 'un\'istruzione che questo processore non ha, ',
+    aborted: 'un arresto anomalo: il motore si è interrotto, ',
+    stack_overflow: 'un arresto anomalo: overflow dello stack, ',
+    corrupted_memory: 'un arresto anomalo: memoria danneggiata, ',
+    library: 'una libreria del motore non si è caricata, ',
+    out_of_memory: 'il computer ha esaurito la memoria, ',
     none: '',
   },
 };

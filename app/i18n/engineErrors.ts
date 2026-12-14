@@ -214,7 +214,33 @@ const DE: Texts = {
   unknown_model: 'Das Studio kennt dieses Modell nicht mehr. Wähle ein anderes.',
 };
 
-const BY_LANGUAGE: Record<Language, Texts> = { en: EN, ru: RU, zh: ZH, ja: JA, ko: KO, pt: PT, hu: HU, de: DE };
+const IT: Texts = {
+  engine_no_answer: 'Il motore si è avviato ma non ha risposto in tempo. Riavvialo; se succede di nuovo, il log è in Impostazioni → Motore locale.',
+  engine_start_stalled: 'Durante l\'avvio il motore non è andato avanti per due minuti. Riavvialo; l\'ultima riga del log è in Impostazioni → Motore locale.',
+  engine_start_cap: 'Il motore era ancora in avvio dopo 15 minuti. Un disco lento o il calcolo sul processore possono richiedere così tanto. Riavvialo; il log è in Impostazioni → Motore locale.',
+  cuda_backend_missing: 'Manca un file della build CUDA del motore nella cartella dello studio. Reinstalla lo studio.',
+  runtime_libraries_failed: 'Impossibile scaricare le librerie del motore. Controlla la connessione e riavvia il motore.',
+  device_missing: 'Il motore non ha trovato una scheda grafica su cui funzionare. Aggiorna il driver grafico o scegli il processore in Impostazioni → Motore locale.',
+  cuda_unsupported: 'Questa scheda grafica o il suo driver non supporta nessuna delle build CUDA del motore. Aggiorna il driver o scegli Vulkan in Impostazioni → Motore locale.',
+  engine_port_busy: 'Un altro programma occupa la porta del motore. Chiudilo o riavvia il computer, poi riprova.',
+  engine_runtime_missing: 'Il motore manca dalla cartella dello studio. Reinstalla lo studio.',
+  model_set_not_selected: 'Nessun set di modelli scelto. Scegli la qualità qui sopra e scaricala.',
+  chosen_card_missing: 'La scheda grafica scelta nelle impostazioni non è presente in questo computer. Scegline un\'altra in Impostazioni → Motore locale.',
+  engine_exited: 'Il motore si è chiuso durante l\'avvio. Riavvialo; se succede di nuovo, segnala il problema con il log da Impostazioni → Motore locale.',
+  engine_failed: 'Il motore non si è avviato. Riavvialo; se succede di nuovo, segnala il problema.',
+  yue2_model_set_missing: 'La qualità YuE2 scelta non è scaricata. Scaricala qui sopra.',
+  yue2_hip_missing: 'La build YuE2 per schede AMD non è installata. Installala in Impostazioni → Motore locale.',
+  yue2_runtime_missing: 'Le librerie del motore per questa scheda grafica non sono ancora scaricate. Riavvia il motore in Impostazioni → Motore locale e lo studio le scaricherà.',
+  ace_files_missing: 'ACE-Step o i file della qualità scelta non sono scaricati. Scaricali qui sopra.',
+  minimax_files_missing: 'MiniMax Music3 o i file della qualità scelta non sono scaricati. Scaricali qui sopra.',
+  model_files_missing: 'Questo modello non è scaricato. Scaricalo qui sopra.',
+  signed_package_gone: 'Questo modello proviene da un vecchio pacchetto che lo studio non usa più. Scegli un altro modello.',
+  openrouter_model_missing: 'Nessun modello musicale OpenRouter scelto. Scegline uno qui sopra.',
+  openrouter_key_missing: 'La chiave OpenRouter non è impostata. Aggiungila in Impostazioni → Provider.',
+  unknown_model: 'Lo studio non conosce più questo modello. Scegline un altro.',
+};
+
+const BY_LANGUAGE: Record<Language, Texts> = { en: EN, ru: RU, zh: ZH, ja: JA, ko: KO, pt: PT, hu: HU, de: DE, it: IT };
 
 /** The words for an engine or model code in `language`; null for a code this window does not know. */
 export function engineErrorText(code: string | null | undefined, language: Language): string | null {

@@ -12,6 +12,7 @@ import { useI18n } from '../context/I18nContext';
 import { setupLabel } from '../services/modelCatalog';
 import { ResourceMonitor } from './ResourceMonitor';
 import { PlayerExtraButtons } from './player/PlayerExtraButtons';
+import { LanguageToggle } from './LanguageToggle';
 
 interface SidebarProps {
   updateShown?: boolean;
@@ -124,6 +125,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       <aside className={`fixed inset-y-0 left-0 z-50 flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-r border-zinc-200 bg-white py-4 transition-[width,transform] duration-300 dark:border-white/5 dark:bg-suno-sidebar md:relative md:inset-auto ${isOpen ? 'w-[min(20rem,calc(var(--vw)*100-2.5rem))] md:w-[200px]' : 'w-[72px] max-md:-translate-x-full'}`}>
+        <div className={`-mt-2 mb-1 flex px-3 ${isOpen ? 'justify-end' : 'justify-center'}`}>
+          <LanguageToggle />
+        </div>
         <div className="mb-6 flex min-w-0 items-center justify-between gap-2 px-3">
           <div className="flex min-w-0 items-center gap-3">
             {/* The studio mark: the application icon. */}

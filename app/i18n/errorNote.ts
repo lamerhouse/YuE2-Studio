@@ -6,4 +6,5 @@ export const errorNoteStrings = {
   ko: { whatToDo: '해결 방법: 텍스트를 복사하거나 진단을 확인하거나 문제를 보고하세요.', copy: '복사', copied: '복사됨', diagnostics: '진단', close: '닫기', details: '자세히', hideDetails: '자세히 숨기기', retry: '다시 시도' },
   pt: { whatToDo: 'O que fazer: copie o texto, veja o diagnóstico ou relate o problema.', copy: 'Copiar', copied: 'Copiado', diagnostics: 'Diagnóstico', close: 'Fechar', details: 'Detalhes', hideDetails: 'Ocultar detalhes', retry: 'Tentar de novo' },
   hu: { whatToDo: 'Másold ki a szöveget, nézd meg a diagnosztikát, vagy jelentsd a hibát.', copy: 'Másolás', copied: 'Másolva', diagnostics: 'Diagnosztika', close: 'Bezárás', details: 'Részletek', hideDetails: 'Részletek elrejtése', retry: 'Újra' },
+  it: { whatToDo: 'Cosa fare: copia il testo, controlla la diagnostica o segnala il problema.', copy: 'Copia', copied: 'Copiato', diagnostics: 'Diagnostica', close: 'Chiudi', details: 'Dettagli', hideDetails: 'Nascondi dettagli', retry: 'Riprova' },
 };

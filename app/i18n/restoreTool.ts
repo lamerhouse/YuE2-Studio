@@ -75,4 +75,13 @@ export const restoreToolStrings: Record<Language, typeof en> = {
     stemAdvice: 'Ha a dal MP3 volt, állítsd helyre, majd válaszd szét újra.',
     chooseSource: 'Válaszd ki az eredeti dalt',
   },
+  it: {
+    description: 'Per tracce da MP3: rimuove gli artefatti di compressione. Non riempie i vuoti lasciati dalla separazione in stem. Il risultato è una nuova traccia accanto all\'originale.',
+    modelHint: 'Per MP3 compressi',
+    stemTitle: name => `Questo è uno stem: ${name}`,
+    stemTitleNoName: 'Questo è uno stem',
+    stemText: 'Il ripristino non riempie i vuoti lasciati dalla separazione e può peggiorare il suono.',
+    stemAdvice: 'Se il brano era un MP3, ripristinalo e separalo di nuovo.',
+    chooseSource: 'Scegli il brano originale',
+  },
 };

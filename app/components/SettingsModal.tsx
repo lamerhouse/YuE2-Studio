@@ -64,6 +64,7 @@ const settingsCorrupt: Record<Language, { message: string; backup: string }> = {
   ko: { message: '설정 파일이 손상되었습니다. 스튜디오는 기본 제공 설정을 사용 중이며 변경 사항을 파일에 저장할 수 없습니다.', backup: '백업:' },
   pt: { message: 'O ficheiro de definições está danificado. O estúdio está a usar as definições incorporadas e não pode guardar alterações no ficheiro.', backup: 'Cópia de segurança:' },
   hu: { message: 'A beállításfájl sérült. A stúdió a beépített beállításokat használja, és nem tudja a módosításokat a fájlba menteni.', backup: 'Biztonsági másolat:' },
+  it: { message: 'Il file delle impostazioni è danneggiato. Lo studio usa le impostazioni predefinite e non può salvare le modifiche nel file.', backup: 'Copia di sicurezza:' },
 };
 
 interface SettingsModalProps {

@@ -238,6 +238,33 @@ const sections: Record<Language, Pick<Guide, 'title' | 'intro' | 'sections'>> = 
       { title: 'Indítás előtt', checklist: ['Egy ember énekel', 'Nincs zene, visszhang vagy háttérének', 'Legalább 10 perc felvétel', 'A hosszú szünetek és a zaj eltávolítva'] },
     ],
   },
+  it: {
+    title: 'Guida all\'addestramento della voce',
+    intro: 'Una voce (un modello RVC) impara il timbro di una persona dal suo canto pulito. Poi la sezione Voci fa cantare qualsiasi brano con quella voce: melodia e parole restano, il timbro cambia.',
+    sections: [
+      { title: 'Cosa serve', list: [
+        'Almeno 10 minuti di canto pulito di una sola persona; 15–40 minuti è meglio — la voce diventa più flessibile e naturale.',
+        'Solo la voce: niente musica, riverbero o eco, niente cori o tracce raddoppiate.',
+        'Note, volumi e fraseggi diversi — il modello canta solo ciò che ha sentito.',
+        'WAV o FLAC sono i migliori; un buon MP3 va bene.',
+      ] },
+      { title: 'Preparare le registrazioni', steps: [
+        'Se la voce esiste solo dentro un brano, apri Strumenti → Dividi in stem, scegli «Voce e base» e prendi la traccia Voce.',
+        'Taglia pause lunghe, colpi di tosse, rumori e i punti in cui canta qualcun altro.',
+        'Non aggiungere compressione né effetti: il modello li impara insieme alla voce.',
+        'Trascina i file o la cartella sulla scheda Addestramento.',
+      ] },
+      { title: 'Come procede l\'addestramento', text: [
+        'Lo studio taglia le registrazioni in pezzi brevi e addestra la voce su una scheda NVIDIA. La barra mostra l\'avanzamento e la versione migliore viene conservata durante l\'addestramento.',
+        'Di solito bastano 200–300 epoche per 10–15 minuti di registrazioni e 100–200 per 30–40 minuti: su un set più grande ogni epoca dura di più.',
+      ] },
+      { title: 'Riconoscere una voce sovraddestrata', list: [
+        'Sulle note che le registrazioni non avevano, la voce suona metallica, robotica o gracchiante.',
+        'Confronta le versioni salvate su un brano sconosciuto e tieni quella più naturale — non per forza l\'ultima.',
+      ] },
+      { title: 'Prima di iniziare', checklist: ['Canta una sola persona', 'Niente musica, eco o cori', 'Almeno 10 minuti di registrazioni', 'Pause lunghe e rumori rimossi'] },
+    ],
+  },
 };
 
 export const voiceTrainingGuide: Record<Language, Guide> = Object.fromEntries(

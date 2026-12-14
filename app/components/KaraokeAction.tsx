@@ -24,6 +24,7 @@ const lyricsConflictText = {
     ko: '이 곡에 이미 가사가 있어 인식한 가사를 적용하지 않았습니다.',
     pt: 'A letra reconhecida não foi aplicada porque a música já tem letra.',
     hu: 'A felismert szöveg nem került mentésre, mert a dalnak már van dalszövege.',
+    it: 'Le parole riconosciute non sono state applicate perché il brano ha già un testo.',
 };
 
 const send = async (url: string, method: 'POST' | 'PUT', body: object): Promise<Record<string, unknown>> => {

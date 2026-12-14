@@ -970,4 +970,139 @@ const de: Guide = {
   ],
 };
 
-export const trainingGuide: Record<Language, Guide> = { en, ru, zh, ja, ko, pt: ptTrainingGuide, hu, de };
+const it: Guide = {
+  title: "Guida all'addestramento LoRA",
+  intro: "Una LoRA è una piccola aggiunta al modello che impara a suonare come i tuoi brani: lo stile, la voce, gli arrangiamenti, la produzione. Trascina questa finestra dal titolo e ridimensionala dall'angolo in basso a destra.",
+  expandAll: "Espandi tutto",
+  collapseAll: "Comprimi tutto",
+  close: "Chiudi",
+  resize: "Trascina per ridimensionare",
+  sections: [
+    {
+      title: "Flusso di lavoro",
+      steps: [
+        "Trascina sulla pagina Addestramento una cartella di brani di un solo artista o di un solo stile, oppure scegli una cartella o dei file con i pulsanti. Lo studio crea un dataset con il nome della cartella. Funzionano WAV, MP3, FLAC, OGG e M4A; un album in un unico file con un .cue viene diviso nei suoi brani, i testi in un .txt o .lrc accanto a un brano vengono presi così come sono.",
+        "Passo 1 · Brani: la preparazione parte da sola. Lo studio prende i testi dai database, separa la voce e riconosce solo i brani che non conoscono, ascolta ogni brano e ne scrive lo stile con il tempo misurato. Ogni brano mostra il proprio stato, l'avanzamento complessivo è in alto.",
+        "Ogni brano ricorda dove si è fermato. Se lo studio viene chiuso o si blocca durante la preparazione, al successivo avvio il lavoro riprende da solo dallo stesso punto, e nulla di già fatto viene rifatto. Un brano non riuscito ha il pulsante Riprova, uno incompleto Completa questo brano: completano solo quel brano.",
+        "Controlla il risultato: fai clic su un brano e si apre con un lettore, il suo stile e il suo testo. Correggi ciò che serve; Descrivi di nuovo e Cerca di nuovo rifanno solo quel brano.",
+        "Passo 2 · Addestramento: il nome della LoRA, una parola trigger (lo studio crea una parola rara dal nome del dataset, ad esempio nrmnkhffn per «Нейромонах Феофан»; cambiala o cancellala come vuoi), il controllo di idoneità e il pulsante Addestra. I file di addestramento (circa 8,6 GB, una sola volta) si scaricano lì. Serve una scheda NVIDIA RTX serie 30 o più recente e circa 11 GB di memoria video.",
+        "Non serve aspettare: mentre la preparazione è in corso, spunta «Avvia l'addestramento da solo quando ogni brano è pronto».",
+        "Passo 3 · Risultato: ascolta i checkpoint e premi In LoRA sotto il migliore; compare nella pagina LoRA. Durante l'addestramento generazione, assistente, karaoke e separazione degli stem non sono disponibili.",
+      ],
+    },
+    {
+      title: "Descrizione automatica dei brani",
+      text: [
+        "Un pacchetto facoltativo (circa 10,5 GB), scaricato una volta dalla scheda Descrivi automaticamente i brani nel passo Brani. Senza di esso lo studio riconosce comunque i testi, e lo stile lo scrivi tu.",
+        "Ogni modello si carica una volta per l'intero dataset e viene rilasciato quando la sua fase è finita: i database dei testi, poi voce e riconoscimento per ciò che manca, poi l'ascolto, poi l'assistente. La scheda tiene un modello alla volta. Così un dataset di cinquanta brani non richiede cinquanta volte il tempo di uno.",
+      ],
+      list: [
+        "MOSS-Music-8B è un modello che ascolta un brano e descrive cosa contiene: genere, voce, strumenti, atmosfera, produzione. L'autore del trainer HOT-Step fa allo stesso modo: una descrizione a orecchio è molto più precisa di una basata sul titolo.",
+        "Beat This! è una rete che trova i battiti in una registrazione; da questi lo studio ricava il tempo. Sui brani di Monetochka ha coinciso con Tunebat e SongBPM entro 1 BPM.",
+        "L'assistente dello studio trasforma tutto questo in una riga di stile YuE2 e mette il tempo misurato alla fine. Da solo MOSS sbaglia il tempo, quindi il suo numero viene sempre sostituito con quello misurato. La tonalità non si scrive in uno stile YuE2: il modello la sceglie da sé quando scrive la partitura.",
+        "MOSS ascolta fino a 7 minuti di un brano, e più ascolta, più memoria video occupa: da 11 GB per un minuto a 18 GB per sette. Su una scheda più piccola ascolta quanto entra della parte centrale del brano; su una scheda sotto i 12 GB usa la sua versione più piccola Q4_K_M; su una scheda sotto gli 8 GB o senza CUDA 13 gira sul processore, qualche minuto a brano. Su una RTX 4090 un brano viene descritto in 6–7 secondi. Tutto gira sul tuo computer, nulla viene inviato altrove.",
+        "Controlla sempre il risultato: il modello può sbagliare genere o strumenti; correggi la riga a mano.",
+      ],
+    },
+    {
+      title: "Quali brani usare",
+      list: [
+        "Un solo artista o uno stile ristretto. Un miscuglio non insegna nulla di preciso.",
+        "Di solito da 5 a 20 brani. L'autore del trainer non ha notato differenze affidabili tra 10 e 20 tracce; album densi di testo o di stili misti sono più difficili da imparare.",
+        "Qualità di registrazione uniforme: versioni in studio, niente rumore dal vivo, jingle radiofonici o frammenti tagliati.",
+        "Brani interi: il trainer li taglia da solo in pezzi da 10 secondi.",
+        "Non aggiungere lo stesso brano due volte (originale e remaster): sbilancia la LoRA verso di esso.",
+      ],
+    },
+    {
+      title: "Stile: cosa scrivere",
+      text: [
+        "Una frase in inglese di circa 35–70 parole, in questo ordine: lingua → genere ed epoca → voce → strumenti → atmosfera → produzione → tempo come «N BPM».",
+        "Non nominare l'artista o il brano, non indicare tonalità o metro, non citare il testo. Per uno strumentale scrivi «instrumental» al posto della lingua.",
+        "Prendi il BPM da un analizzatore o da un database di tracce invece di indovinarlo: un tempo sbagliato insegna la cosa sbagliata.",
+        "Non scrivere la parola trigger nello stile: la aggiunge lo studio.",
+      ],
+      examples: [
+        {
+          label: "Esempio",
+          body: "Russian-language 2010s indie pop with bright synth pop touches, young female lead vocal with a playful ironic delivery and light doubled harmonies, analog synths, drum machine and clean electric guitar, carefree yet slightly melancholic mood, crisp modern bedroom-pop production with a warm low end, 120 BPM",
+        },
+      ],
+    },
+    {
+      title: "Testo",
+      list: [
+        "Esattamente le parole cantate, senza accordi, link o note. Confronta sempre con la registrazione i testi presi dai siti web.",
+        "Indica le parti: [Verse 1], [Chorus], [Verse 2], [Bridge], [Outro], ogni parte su una nuova riga.",
+        "Un .txt o .lrc con lo stesso nome dell'audio viene preso quando il brano viene aggiunto; i timestamp di un .lrc vengono rimossi.",
+        "Dove manca il testo, lo studio lo cerca nei database aperti di testi - LRCLIB, QQ Music, Kugou - per artista, titolo e durata (artista e titolo vengono dai tag del file, o dal suo nome e dalle cartelle). Solo quando nessun database conosce il brano la voce viene separata e le parole riconosciute da Whisper, che è molto meno preciso. Sopra il testo è indicato da dove proviene. Controlla sempre il risultato.",
+        "Se il riconoscitore non sente parole, il brano viene segnato come strumentale. Se è sbagliato, togli la spunta da Strumentale e premi Cerca di nuovo.",
+      ],
+    },
+    {
+      title: "Cosa fa lo studio da solo",
+      list: [
+        "Converte tutto in WAV a 48 kHz e lo taglia in pezzi da 10 secondi.",
+        "Costruisce una partitura per ogni brano (SheetSage2).",
+        "Inserisce la parola trigger nell'addestramento, e nello stile quando scegli questa LoRA per un brano.",
+        "Salva un checkpoint ogni 10 passi e alla fine dell'addestramento.",
+        "Con la ricetta Come prima separa anche la voce dei brani con testo, allinea le parole al tempo sulla voce (il modello impara dove viene cantata ogni parola) e ferma l'addestramento da solo quando la LoRA è abbastanza vicina (secondo la metrica KL).",
+      ],
+    },
+    {
+      title: "Cosa devi fare tu",
+      list: [
+        "Scegliere i brani e verificarne la qualità.",
+        "Controllare stili e testi scritti dallo studio: il modello e il riconoscimento sbagliano. Senza il pacchetto di descrizione automatica lo stile si scrive a mano.",
+        "Senza il pacchetto di descrizione automatica, trovare il tempo (BPM); con il pacchetto lo misura lo studio.",
+        "Scegliere un checkpoint a orecchio.",
+      ],
+    },
+    {
+      title: "Impostazioni della sessione",
+      text: [
+        "Il predefinito è la ricetta allineata alla base, la principale dell'autore del trainer HOT-Step dal 27 settembre 2026: la LoRA impara nello stesso modo in cui è stato addestrato il modello base, secondo il rapporto tecnico del modello. Non toccare le impostazioni senza un motivo.",
+      ],
+      list: [
+        "La ricetta stabilisce la dimensione: Veloce sono 100 passi da 4 brani, Bilanciata 200 passi da 4 brani (predefinita), Approfondita 300 passi da 8 brani, circa tre volte più lunga di Bilanciata.",
+        "Dentro la ricetta: AdamW a 1e-4 con un breve riscaldamento, che scende al 10% del tasso alla fine; la composizione impara con peso 0,25 e solo su ciò che il modello genera da sé; il 10% dei passi omette lo stile, il 10% il testo, il 10% entrambi; la metà del suono vede l'intero brano. Non serve l'allineamento del testo, quindi separazione e allineamento della voce vengono saltati, e le registrazioni mantengono il loro volume.",
+        "LoKr 64 / fattore 4 / alpha 256: un adapter leggero (circa 106 MB); in alternativa si può scegliere LoRA.",
+        "Come prima: arresto per KL è la ricetta precedente dello studio: Prodigy, arresto a KL = 1,4 (la somiglianza inizia intorno a 1,25, il modello degrada intorno a 1,9), un limite di 750 passi, un checkpoint ogni 50 passi, allineamento del testo (richiede il separatore della voce); l'arresto può passare a epoche.",
+        "Una sessione avviata in una versione precedente dello studio continua con la ricetta con cui è partita.",
+      ],
+    },
+    {
+      title: "Scegliere un checkpoint e generare",
+      list: [
+        "Scegli a orecchio, non dal grafico della loss: genera lo stesso brano con checkpoint diversi.",
+        "Premi «In LoRA» sotto il passo che vuoi: la LoRA compare nella pagina LoRA come «sessione · passo».",
+        "Quando scegli la LoRA nella pagina Crea, il trigger viene aggiunto da solo.",
+        "La LoRA ha due intensità: composizione (AR) e suono (NAR), 1 e 1 per impostazione predefinita. L'autore del trainer ha sentito il suono migliore con NAR intorno a 2.",
+      ],
+    },
+    {
+      title: "Quando qualcosa non va",
+      list: [
+        "I brani vanno in loop, non hanno un finale, la voce si sfalda: la LoRA è sovraddestrata; prendi un checkpoint precedente o abbassa l'intensità.",
+        "La LoRA non cambia quasi nulla: prendi un checkpoint successivo o la ricetta Approfondita, controlla stili e testi, aggiungi brani.",
+        "Con Come prima le parole si staccano dalla musica: controlla il testo; righe in più e ripetizioni assenti nella registrazione sballano l'allineamento.",
+        "L'addestramento Come prima non parte con un errore sul separatore: installa il separatore della voce o disattiva l'allineamento del testo.",
+      ],
+    },
+    {
+      title: "Lista di controllo prima di una sessione",
+      checklist: [
+        "Brani di un solo artista o stile, da 5 a 20, di buona qualità.",
+        "Nessun duplicato o frammento.",
+        "Ogni brano ha uno stile in inglese di una frase con BPM, senza artista né titolo.",
+        "Testi confrontati con la registrazione e marcati [Verse] / [Chorus].",
+        "Strumentali spuntati, brani con voce non spuntati.",
+        "Nessun triangolo giallo.",
+        "È impostata una parola trigger rara.",
+        "Circa 11 GB di VRAM liberi, generazione ferma.",
+      ],
+    },
+  ],
+};
+
+export const trainingGuide: Record<Language, Guide> = { en, ru, zh, ja, ko, pt: ptTrainingGuide, hu, de, it };

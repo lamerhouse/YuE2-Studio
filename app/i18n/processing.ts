@@ -386,7 +386,7 @@ const hu: typeof en = {
 export const processingStrings = { en, ru, zh, ja, ko, hu };
 
 /** The unit of the peak clip: how many samples in a million may stay above full scale. */
-export const processingUnitStrings: Record<'en' | 'ru' | 'zh' | 'ja' | 'ko' | 'pt' | 'hu', { perMillion: string }> = {
+export const processingUnitStrings: Record<'en' | 'ru' | 'zh' | 'ja' | 'ko' | 'pt' | 'hu' | 'it', { perMillion: string }> = {
   en: { perMillion: 'per million' },
   ru: { perMillion: 'на миллион' },
   zh: { perMillion: '每百万' },
@@ -394,4 +394,5 @@ export const processingUnitStrings: Record<'en' | 'ru' | 'zh' | 'ja' | 'ko' | 'p
   ko: { perMillion: '/백만' },
   pt: { perMillion: 'por milhão' },
   hu: { perMillion: 'milliónként' },
+  it: { perMillion: 'per milione' },
 };

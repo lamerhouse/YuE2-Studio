@@ -57,6 +57,11 @@ const labels = {
     effects: 'Soundeffekte', environment: 'Atmosphäre', speechOmitted: 'Lass die gesprochenen Worte leer, um Sprache wegzulassen.',
     examples: { caption: 'z. B. Eine regnerische Straße bei Nacht', music: 'z. B. Langsame Bluesgitarre', speech_text: 'z. B. Danke fürs Vorbeischauen', speech_style: 'z. B. Warme, müde Männerstimme', effects: 'z. B. Münzen in einem Gitarrenkoffer', environment: 'z. B. Regen, Verkehr in der Ferne' },
   },
+  it: {
+    caption: 'Riepilogo della scena', music: 'Musica', speech_text: 'Parole pronunciate', speech_style: 'Voce e interpretazione',
+    effects: 'Effetti sonori', environment: 'Ambiente', speechOmitted: 'Lascia vuote le parole pronunciate per omettere il parlato.',
+    examples: { caption: 'es. Una strada piovosa di notte', music: 'es. Chitarra blues lenta', speech_text: 'es. Grazie per esserti fermato', speech_style: 'es. Voce maschile calda e stanca', effects: 'es. Monete in una custodia di chitarra', environment: 'es. Pioggia, traffico lontano' },
+  },
 };
 
 export function MiDashengFields({ value, onChange, controlClassName }: { value: MiDashengPrompt; onChange: (value: MiDashengPrompt) => void; controlClassName: string }) {

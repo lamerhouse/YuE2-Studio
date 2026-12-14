@@ -16,6 +16,7 @@ const forms: Record<Language, (count: number) => string> = {
   ja: () => '録音',
   ko: () => '녹음',
   zh: () => '条录音',
+  it: count => (count === 1 ? 'registrazione' : 'registrazioni'),
 };
 
 /** "1 recording", "5 записей": the number of recordings of a voice set in the window's language. */

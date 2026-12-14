@@ -178,4 +178,26 @@ const de: typeof en = {
     `Hör dir diese KI-Musik an: „${title}“ – Erstellt mit YuE2 Studio. #AIMusic #MusicTech #OpenSource`,
 };
 
-export const ruFixVideoStrings: Record<Language, RuFixVideoStrings> = { en, ru, zh, ja, ko, pt, hu, de };
+const it: RuFixVideoStrings = {
+  shareEmail: 'Email',
+  shareEmailTooltip: 'Condividi via email',
+  shareEmailSubject: 'Ascolta questo brano generato con l\'IA',
+  shareEmailBody: (title, creator, genreLine, url) =>
+    `Ciao!\n\nHo creato questo brano con l'IA e ho pensato che potesse piacerti:\n\n«${title}» di ${creator}${genreLine}\n\nAscoltalo qui: ${url}\n\nCreato con YuE2 Studio.`,
+  shareOriginal: 'Originale',
+  shareUnknownArtist: 'Artista sconosciuto',
+  shareText_default: (title, style) =>
+    `«${title}»${style ? ` (${style})` : ''} — Creato con YuE2 Studio`,
+  shareText_x: (title, styleTag) =>
+    `Ho appena creato «${title}» con YuE2 Studio! ${styleTag}#AIMusic #YuE2`,
+  shareText_reddit: (title, style) =>
+    `[Musica IA] ${title} — ${style} | Creato con YuE2 Studio`,
+  shareText_whatsapp: (title, creator, genreLine) =>
+    `Ascolta questo brano generato con l'IA!\n\n«${title}» di ${creator}${genreLine}\n\nCreato con YuE2 Studio.`,
+  shareText_telegram: (title, creator, genreLine) =>
+    `«${title}» di ${creator}${genreLine}\n\nCreato con YuE2 Studio`,
+  shareText_linkedin: title =>
+    `Ascolta questa musica generata con l'IA: «${title}» — Creata con YuE2 Studio. #AIMusic #MusicTech #OpenSource`,
+};
+
+export const ruFixVideoStrings: Record<Language, RuFixVideoStrings> = { en, ru, zh, ja, ko, pt, hu, de, it };

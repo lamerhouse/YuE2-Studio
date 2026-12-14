@@ -48,6 +48,11 @@ export const modelPageLabels: Record<Language, {
     needsDownload: 'Download erforderlich', unsupported: 'Auf diesem Computer nicht verfügbar', showUnsupported: 'Auf diesem Computer nicht verfügbare Modelle anzeigen', shortNav: 'Modelle',
     storageUsage: '{free} von {total} frei · Modelle belegen {used}', engines: 'Engines', builtIn: 'Integriert',
     unsupportedEngine: 'Auf diesem Computer nicht verfügbar', noEngineDetails: 'Keine Informationen zur Engine-Version.' },
+  it: { updates: 'Aggiornamenti', current: 'Tutto aggiornato', vocals: 'Brani con voce', instrumental: 'Strumentali e suono', covers: 'Cover e voce',
+    otherEngines: 'Altri motori · sperimentali', experimental: 'Sperimentale', details: 'Dettagli', ownRoles: 'Set personalizzato per ruolo',
+    needsDownload: 'Download necessario', unsupported: 'Non disponibile su questo computer', showUnsupported: 'Mostra ciò che non è disponibile su questo computer', shortNav: 'Modelli',
+    storageUsage: '{free} liberi su {total} · i modelli occupano {used}', engines: 'Motori', builtIn: 'Integrato',
+    unsupportedEngine: 'Non disponibile su questo computer', noEngineDetails: 'Nessun dettaglio sul motore.' },
 };
 
 export const showUnsupportedEngines: Record<Language, string> = {
@@ -59,6 +64,7 @@ export const showUnsupportedEngines: Record<Language, string> = {
   pt: 'Mostrar motores incompatíveis',
   hu: 'Nem támogatott motorok megjelenítése',
   de: 'Nicht unterstützte Engines anzeigen',
+  it: 'Mostra i motori non supportati',
 };
 
 
@@ -117,6 +123,12 @@ export const componentCatalogueStrings: Record<Language, {
     checked: when => `geprüft: ${when}`,
     failed: reason => `Eine neuere Liste konnte nicht geprüft werden: ${reason}. Die gespeicherte Liste wird verwendet.`,
   },
+  it: {
+    list: (sequence, date) => `Catalogo dei componenti n. ${sequence} del ${date}`,
+    builtIn: 'quello integrato in questa versione',
+    checked: when => `controllato ${when}`,
+    failed: reason => `Impossibile controllare un elenco più recente: ${reason}. È in uso l'elenco salvato.`,
+  },
 };
 
 /** The engine cards: their details, the models line, and a catalogue check that could not reach the site. */
@@ -129,6 +141,7 @@ export const engineCardStrings: Record<Language, { retry: string; offline: strin
   pt: { retry: 'Tentar de novo', offline: 'Não foi possível verificar se há uma lista de downloads mais recente: o site não respondeu. A lista guardada está em uso.', unsupported: 'Indisponível' },
   hu: { retry: 'Újra', offline: 'Nem sikerült frissebb letöltési listát keresni: a webhely nem válaszolt. A mentett lista van használatban.', unsupported: 'Nem érhető el' },
   de: { retry: 'Erneut versuchen', offline: 'Es konnte nicht nach einer neueren Downloadliste gesucht werden: Die Website hat nicht geantwortet. Die gespeicherte Liste wird verwendet.', unsupported: 'Nicht verfügbar' },
+  it: { retry: 'Riprova', offline: 'Impossibile controllare un elenco di download più recente: il sito non ha risposto. È in uso l\'elenco salvato.', unsupported: 'Non disponibile' },
 };
 
 export const enginePageStrings: Record<Language, readonly [string, string, string]> = {
@@ -140,4 +153,5 @@ export const enginePageStrings: Record<Language, readonly [string, string, strin
   pt: ['Modelos e motores', 'A verificar…', 'Estado indisponível'],
   hu: ['Modellek és motorok', 'Ellenőrzés…', 'Az állapot nem érhető el'],
   de: ['Modelle und Engines', 'Wird geprüft …', 'Status nicht verfügbar'],
+  it: ['Modelli e motori', 'Controllo…', 'Stato non disponibile'],
 };

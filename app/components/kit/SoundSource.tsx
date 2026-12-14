@@ -50,6 +50,7 @@ const microphoneChanged: Record<Language, (name: string) => string> = {
   ko: name => `선택한 마이크의 연결이 끊겼습니다. 이제 “${name}”을(를) 사용합니다.`,
   pt: name => `O microfone selecionado foi desligado. Agora está a ser usado “${name}”.`,
   hu: name => `A kiválasztott mikrofon levált. Most a(z) „${name}” van használatban.`,
+  it: name => `Il microfono selezionato si è disconnesso. Ora è in uso «${name}».`,
 };
 
 const recordingStopErrors: Record<Language, Record<'recording_id_required' | 'recording_mismatch' | 'not_recording', string>> = {
@@ -92,6 +93,11 @@ const recordingStopErrors: Record<Language, Record<'recording_id_required' | 're
     recording_id_required: 'A mikrofonfelvételt nem sikerült azonosítani.',
     recording_mismatch: 'Már egy másik felvétel készül. Az nem állt le.',
     not_recording: 'A mikrofon már nem rögzít.',
+  },
+  it: {
+    recording_id_required: 'Impossibile identificare la registrazione del microfono.',
+    recording_mismatch: 'È in corso la registrazione di un’altra take, che non è stata interrotta.',
+    not_recording: 'Il microfono non sta più registrando.',
   },
 };
 

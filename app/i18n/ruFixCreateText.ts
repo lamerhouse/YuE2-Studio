@@ -178,4 +178,26 @@ const de: typeof en = {
   playlistCover_read: 'Das Cover-Bild konnte nicht gelesen werden.',
 };
 
-export const createTextStrings: Record<Language, CreateTextStrings> = { en, ru, zh, ja, ko, pt, hu, de };
+const it: CreateTextStrings = {
+  createTopP: 'Top-P (probabilità cumulativa)',
+  createTopK: 'Top-K (numero di candidati)',
+  createCfgScale: 'Scala CFG',
+  audioFormatWavFloat32: 'WAV (32 bit in virgola mobile)',
+  samplerPingPong: 'Ping-pong',
+  samplerEuler: 'Euler',
+  sliderEngineDefault: 'Predefinito del motore',
+  chooseStyleSuggestion: 'Scegli un suggerimento',
+  replaySeedInvalid: 'Inserisci un numero intero non negativo per il seed.',
+  assistantRequestFailed: 'L\'assistente non è riuscito a completare la richiesta.',
+  createModelCatalogueInvalid: 'Il catalogo dei modelli ha restituito dati non validi.',
+  createStressMarkFailed: 'Impossibile inserire l\'accento nel testo.',
+  scoreNoVariants: 'La composizione non ha restituito varianti dello spartito.',
+  scoreInstrumentalFailed: 'Impossibile rendere strumentale lo spartito.',
+  playlistCover_type: 'Usa un\'immagine in uno di questi formati: {formats}.',
+  playlistCover_size: 'L\'immagine non deve superare {maxMb} MB.',
+  playlistCover_unavailable: 'La modifica delle immagini non è disponibile.',
+  playlistCover_resizedSize: 'L\'immagine di copertina è troppo grande anche dopo il ridimensionamento.',
+  playlistCover_read: 'Impossibile leggere l\'immagine di copertina.',
+};
+
+export const createTextStrings: Record<Language, CreateTextStrings> = { en, ru, zh, ja, ko, pt, hu, de, it };

@@ -10,4 +10,5 @@ export const enginePauseStrings: Record<Language, typeof en> = {
   pt: { pause: 'Pausar motor YuE2', resume: 'Retomar motor YuE2', paused: 'Motor YuE2 em pausa', failed: 'Não foi possível alterar o estado do motor YuE2.' },
   hu: { pause: 'YuE2 motor szüneteltetése', resume: 'YuE2 motor folytatása', paused: 'A YuE2 motor szünetel', failed: 'Nem sikerült módosítani a YuE2 motor állapotát.' },
   de: { pause: 'YuE2-Engine pausieren', resume: 'YuE2-Engine fortsetzen', paused: 'YuE2-Engine pausiert', failed: 'Der Zustand der YuE2-Engine konnte nicht geändert werden.' },
+  it: { pause: 'Metti in pausa il motore YuE2', resume: 'Riprendi il motore YuE2', paused: 'Motore YuE2 in pausa', failed: 'Impossibile cambiare lo stato del motore YuE2.' },
 };

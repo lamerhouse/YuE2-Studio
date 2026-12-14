@@ -9,6 +9,7 @@ export const updateRuntimeLabel: Record<Language, string> = {
   ko: '{engine} 런타임',
   pt: 'Ambiente de execução do {engine}',
   hu: '{engine} futtatókörnyezet',
+  it: 'Runtime di {engine}',
 };
 
 export const updateHintStrings: Record<Language, { resume: string }> = {
@@ -20,4 +21,5 @@ export const updateHintStrings: Record<Language, { resume: string }> = {
   ko: { resume: '끝난 부분은 남습니다. 멈춘 파일은 다시 내려받을 수 있습니다. «업데이트»를 누르면 이어서 진행합니다.' },
   pt: { resume: 'As partes concluídas ficam; o ficheiro onde parou pode ser descarregado de novo. Carregue em Atualizar para continuar.' },
   hu: { resume: 'A befejezett részek megmaradnak. Lehet, hogy a megszakadt fájl letöltése újrakezdődik. A folytatáshoz válaszd a Frissítés gombot.' },
+  it: { resume: 'Le parti completate restano; il file su cui si è fermato potrebbe essere scaricato di nuovo. Premi Aggiorna per continuare.' },
 };

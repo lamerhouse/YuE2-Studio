@@ -102,6 +102,15 @@ export const musicSourceStrings = {
     modelSettings: 'Modelleinstellungen', createOptions: 'Erstellungsoptionen',
     groupCloud: 'In der Cloud · OpenRouter', findModel: 'Modell suchen', noModels: 'Kein Modell mit diesem Namen',
   },
+  it: {
+    updateModel: 'Aggiorna', transferStages: { verifying: 'Verifica…', downloading: 'Download…', activating: 'Attivazione…' },
+    modelFamily: 'Modello', refreshPackages: 'Aggiorna i modelli installabili', installModel: 'Installa', installing: 'Installazione…', engine: 'Motore musicale', local: 'YuE2 locale', model: 'Modello musicale OpenRouter', choose: 'Seleziona un modello',
+    loading: 'Caricamento dei modelli OpenRouter…', empty: 'Nessun modello musicale OpenRouter disponibile.',
+    catalogError: 'Impossibile caricare i modelli musicali OpenRouter.', refresh: 'Aggiorna modelli',
+    keyMissing: 'Aggiungi una chiave API OpenRouter per generare musica.', openCloudSettings: 'Apri impostazioni cloud',
+    openResources: 'Installa modelli locali',
+    groupLocal: 'Su questo computer', otherModels: 'Altri modelli', hintYue: 'Un brano con voce e la sua partitura', hintAce: 'Veloce: dall\'idea al brano, cover, modifiche', hintMiniMax: 'Tracce lunghe da una descrizione dettagliata', hintCloud: 'Modelli cloud con la tua chiave, senza scheda grafica', hintModels: { heartmula: 'Un brano con voce da testo e tag', mulacover: 'Una nuova versione di una traccia della libreria', 'stable-audio-3-medium': 'Musica strumentale e loop da una descrizione, modello più grande', stable_audio: 'Musica strumentale e loop da una descrizione', minimax_h3: 'Musica strumentale da una descrizione', midashenglm_gen: 'Una scena sonora con parlato opzionale', magenta_realtime_2: 'Musica strumentale in uno stile descritto o nello stile di una traccia', vevo2: 'Canta il tuo testo con una voce della libreria', soulx_singer: 'Canto da note e fonemi allineati', soulx_singer_svc: 'Sposta una parte cantata su un\'altra voce' }, needsDownload: 'richiede un download', experimental: 'sperimentale', engineShort: 'Motore', modelSettings: 'Impostazioni del modello', createOptions: 'Opzioni di creazione', groupCloud: 'Nel cloud · OpenRouter', findModel: 'Cerca un modello', noModels: 'Nessun modello con questo nome',
+  },
 };
 
 export const miDashengDurationStrings = {
@@ -113,6 +122,7 @@ export const miDashengDurationStrings = {
   pt: { limit: 'Limite de duração (segundos)', hint: 'O modelo arredonda o limite em blocos de áudio e pode terminar antes.', requested: 'Limite de duração solicitado', effective: 'Duração do áudio', default: 'Padrão do modelo' },
   hu: { limit: 'Időtartamkorlát (mp)', hint: 'A modell hangblokkokra kerekíti a korlátot, és hamarabb is végezhet.', requested: 'Kért időtartamkorlát', effective: 'A hang időtartama', default: 'Modell alapértéke' },
   de: { limit: 'Längengrenze (Sekunden)', hint: 'Das Modell rundet die Grenze auf Audioblöcke und kann früher fertig sein.', requested: 'Angefragte Längengrenze', effective: 'Audiodauer', default: 'Modellstandard' },
+  it: { limit: 'Limite di durata (secondi)', hint: 'Il modello arrotonda il limite a blocchi audio e può terminare prima.', requested: 'Limite di durata richiesto', effective: 'Durata dell\'audio', default: 'Predefinito del modello' },
 };
 
 export const nativeMusicSourceStrings = {
@@ -195,5 +205,15 @@ export const nativeMusicSourceStrings = {
     h3PromptRequired: 'Gib für MiniMax-H3 einen Prompt für Instrumentalmusik ein.',
     settings: 'Generierungseinstellungen', default: 'Automatisch', duration: 'Dauer (Sekunden)', steps: 'Schritte',
     seed: 'Seed', lmSeed: 'Seed des Sprachmodells', scoreKept: 'Der Entwurf behält deine ABC-Partitur. Dieses Modell verwendet sie nicht.',
+  },
+  it: {
+    model: 'Modello locale', loading: 'Verifica della disponibilità del modello…', error: 'Impossibile verificare la disponibilità del modello.',
+    engineMissing: 'Questo motore non è installato.', empty: 'Nessun profilo disponibile.', unavailable: 'Non disponibile',
+    chooseLegacyProfile: 'Scegli un profilo per creare una nuova take. Questo brano usava questi file del modello.',
+    styleAndLyricsRequired: 'Inserisci sia uno stile sia un testo per MiniMax Music3.',
+    experimental: 'Sperimentale', manualWeights: 'Scarica manualmente i pesi mancanti', modelDirectory: 'Metti i file nella cartella dati dello Studio in', modelLicense: 'Licenza del modello',
+    h3PromptRequired: 'Inserisci un prompt di musica strumentale per MiniMax-H3.',
+    settings: 'Impostazioni di generazione', default: 'Auto', duration: 'Durata (secondi)', steps: 'Passi',
+    seed: 'Seed', lmSeed: 'Seed del modello linguistico', scoreKept: 'La bozza mantiene la tua partitura ABC. Questo modello non la usa.',
   },
 };

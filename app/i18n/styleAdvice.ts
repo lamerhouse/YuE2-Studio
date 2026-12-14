@@ -74,4 +74,13 @@ export const styleAdvice: Record<Language, Record<StyleRule | 'title', string>> 
     instruments: '选出四至六种主要乐器。', voice: '描述人声的音域、音色或演唱方式。',
     lyrics: '将歌词和段落标记移到歌词栏。',
   },
+  it: {
+    title: 'Suggerimenti sullo stile', language: 'Inizia con la lingua della voce, oppure «instrumental».',
+    tempo: 'Per un tempo preciso, termina con un tag come «120 BPM».', length: 'Prova con 12–50 parole per uno stile completo.',
+    numbers: 'Descrivi il suono di misure o numeri in termini musicali.', negative: 'Indica il suono che vuoi, ad esempio «solo piano».',
+    instruction: 'Trasforma le istruzioni in brevi descrittori musicali.', artist: 'Descrivi il suono o l\'interpretazione dell\'artista.',
+    genres: 'Scegli un genere principale perché l\'arrangiamento abbia una direzione chiara.', quality: 'Indica lo strumento o la texture che crea questo suono.',
+    instruments: 'Scegli da quattro a sei strumenti da mettere in primo piano.', voice: 'Descrivi il registro, il timbro o l\'interpretazione della voce.',
+    lyrics: 'Sposta le righe del testo e le etichette delle sezioni in Testo.',
+  },
 };

@@ -59,4 +59,11 @@ export const songbookStrings: Record<Language, typeof en> = {
     lyricLanguage: 'Sprache des Songtexts', approximate: 'Geschätzte Zuordnung von Text zu Noten',
     unaligned: 'Songtext ohne Zuordnung zu den Noten', noShape: 'Kein unterstütztes Griffbild für',
   },
+  it: {
+    title: 'Canzoniere', transpose: 'Trasponi (semitoni)', capo: 'Tasto del capotasto', instrument: 'Diteggiature degli accordi',
+    guitar: 'Chitarra', ukulele: 'Ukulele', numbered: 'Notazione numerica (jianpu)', print: 'Stampa A4',
+    close: 'Chiudi il canzoniere', key: 'Tonalità', unavailable: 'Impossibile aprire questo spartito.',
+    lyricLanguage: 'Lingua del testo', approximate: 'Allineamento stimato del testo',
+    unaligned: 'Testo senza allineamento allo spartito', noShape: 'Nessuna diteggiatura supportata per',
+  },
 };

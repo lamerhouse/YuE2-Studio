@@ -806,11 +806,12 @@ mod tests {
     #[test]
     fn every_code_has_a_translation_in_every_language() {
         let dictionary = include_str!("../../../app/i18n/engineErrors.ts");
+        let languages = crate::song_errors::window_language_count();
         let missing: Vec<_> = CODES
             .iter()
             .filter_map(|code| {
                 let found = dictionary.matches(&format!("\n  {code}:")).count();
-                (found != 8).then(|| format!("{code}: {found} of 8"))
+                (found != languages).then(|| format!("{code}: {found} of {languages}"))
             })
             .collect();
         assert!(missing.is_empty(), "without a translation: {missing:?}");

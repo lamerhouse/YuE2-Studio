@@ -2,6 +2,8 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+([\-+][0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [string]$ReleaseNotes = "",
+    # The GitHub release tag the installer is uploaded under; latest.json points there.
+    [string]$ReleaseTag,
     [ValidateSet('auto', 'cuda', 'vulkan', 'all')]
     [string]$RuntimeBackend = 'all',
     # The CUDA 12 toolkit of the engine's second CUDA backend.
@@ -14,6 +16,13 @@ $ErrorActionPreference = 'Stop'
 $configuredVersion = (Get-Content -Raw (Join-Path $PSScriptRoot '..\desktop\src-tauri\tauri.conf.json') | ConvertFrom-Json).version
 if (-not $Version) { $Version = $configuredVersion }
 elseif ($Version -ne $configuredVersion) { throw "desktop/src-tauri/tauri.conf.json says $configuredVersion, not $($Version): change the version there" }
+if (-not $ReleaseTag) { $ReleaseTag = "v$Version" }
+
+# Updates are downloaded from the repository the updater endpoint names, so the
+# installer link in latest.json follows it rather than a hard-coded owner.
+$updaterEndpoint = (Get-Content -Raw (Join-Path $PSScriptRoot '..\desktop\src-tauri\tauri.release.conf.template.json') | ConvertFrom-Json).plugins.updater.endpoints[0]
+if ($updaterEndpoint -notmatch '^(https://github\.com/[^/]+/[^/]+)/releases/') { throw "the updater endpoint is not a GitHub release: $updaterEndpoint" }
+$releaseRepoUrl = $Matches[1]
 
 $whereTheKeyIs = @'
 The updater signing key lives on the release machine:
@@ -100,6 +109,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "the VST host build failed with exit code $LASTEXITCODE" }
     }
 
+    node (Join-Path $PSScriptRoot 'stage-mixlens.mjs')
+    if ($LASTEXITCODE -ne 0) { throw 'MixLens staging failed.' }
+
     # After the engine: one test reads the staged bundle's import tables and
     # fails if it names a library neither shipped nor downloaded on first start.
     cargo test --workspace
@@ -149,6 +161,7 @@ try {
     Copy-Item $engineResourceRoot (Join-Path $portableRoot 'resources\yue2-cpp') -Recurse -Force
     Get-ChildItem (Join-Path $portableRoot 'resources\yue2-cpp') -Filter '*.pdb' | Remove-Item -Force
     Copy-Item $vstResourceRoot (Join-Path $portableRoot 'resources\vst-host') -Recurse -Force
+    Copy-Item (Join-Path $tauriRoot 'resources\analysis-tools-win32') (Join-Path $portableRoot 'resources\analysis-tools') -Recurse -Force
     New-Item -ItemType File -Path (Join-Path $portableRoot 'portable.flag') -Force | Out-Null
     $portableZip = Join-Path $releaseDir "YuE2-Studio-$Version-portable-windows-x64.zip"
     if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
@@ -161,7 +174,7 @@ try {
         platforms = [ordered]@{
             'windows-x86_64' = [ordered]@{
                 signature = $signature
-                url = "https://github.com/timoncool/YuE2-Studio/releases/download/v$Version/$assetName"
+                url = "$releaseRepoUrl/releases/download/$ReleaseTag/$assetName"
             }
         }
     }

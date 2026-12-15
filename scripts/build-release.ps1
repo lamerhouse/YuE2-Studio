@@ -185,6 +185,8 @@ try {
         ($latest | ConvertTo-Json -Depth 8),
         (New-Object System.Text.UTF8Encoding($false))
     )
+    # One double-click upgrade for someone on an older build (see upgrade-installer.nsi).
+    & (Join-Path $PSScriptRoot 'build-upgrade-installer.ps1') -Version $Version
     Get-ChildItem $releaseDir -File | Select-Object Name, Length | Format-Table | Out-Host
 }
 catch {

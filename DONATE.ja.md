@@ -5,7 +5,7 @@
 お使いのパソコンで動く無料アプリを作っています。音楽、吹き替え、音声など、分野はさまざまです。ソースコードはすべて公開されていて、GitHub にあります。
 
 <p>
-<a href="https://app.lava.top/timoncool"><img src=".github/donate/ja-lava-button-aa4e4f32.svg" alt="中国を含むどの国からでも. 一回限りの寄付 · 毎月の支援. Visa · Mastercard · Apple Pay · PayPal · JCB · Diners Club · Discover · PIX · SEPA · iDEAL / Wero · Bancontact · MB WAY · Mir · SBP" width="450"></a>&nbsp;&nbsp;<a href="https://boosty.to/neuro_art"><img src=".github/donate/ja-boosty-button-0cdb99ac.svg" alt="ロシア・ベラルーシ・CIS から. 毎月のサブスク. Visa / Mastercard（どの国からでも、USD・EUR）· ロシアのカード（Mir）· SBP · SberPay" width="370"></a>
+<a href="https://app.lava.top/products/b2b5622d-76aa-4f3f-a551-863974877dc5/46fa7e6f-7a34-4c7c-b171-fab47d03eae0?currency=USD"><img src=".github/donate/ja-lava-button-aa4e4f32.svg" alt="中国を含むどの国からでも. 一回限りの寄付. Visa · Mastercard · Apple Pay · PayPal · JCB · Diners Club · Discover · PIX · SEPA · iDEAL / Wero · Bancontact · MB WAY · Mir · SBP" width="450"></a>&nbsp;&nbsp;<a href="https://boosty.to/neuro_art"><img src=".github/donate/ja-boosty-button-0cdb99ac.svg" alt="ロシア・ベラルーシ・CIS から. 毎月のサブスク. Visa / Mastercard（どの国からでも、USD・EUR）· ロシアのカード（Mir）· SBP · SberPay" width="370"></a>
 </p>
 
 ## なぜ大切か
@@ -164,7 +164,7 @@ Boosty は Patreon のようなクリエイター支援プラットフォーム�
 
 これは私の費用のほんの一部で、ほかにもまだたくさんあります。
 
-- **Claude Code（Max 20× プラン）** — $200 /月. メインの開発ツールです。利用枠の大半がバグ修正に消え、新しいアプリに回せる分はほぼ残りません。動画や画像向けのスタジオも計画していますが、今は文字どおり資金がありません。ご支援があれば 2 つ目のアカウントを契約して、もっと多くのものを作れます。
+- ~~Claude Code Max 20×~~ → **ChatGPT Pro 500** — $500 /月. 毎日 Codex を使って各スタジオの開発やバグ修正、新しいモデルのテストをしています。皆さんのご支援が利用料の支払いに役立っています。
 - **OpenRouter** — ~$50 /月. テスト用のクラウドモデルです。ほかのモデルで動作を確かめたり、セキュリティ関連の課題や Claude が引き受けないタスクを片付けたり、モデルを比較して最適なものを選んだりしています。
 - **食費とその他もろもろ**. ほかに仕事はしておらず、すべての時間をこの活動に注いでいます。だからこそ、1 ドルでも本当に助かります。もし余裕があれば、ご支援をお願いします。
 - **Cloudflare** — ~$50 /月. アプリを支えるサービスの多くがここで動いていて、負荷に応じて請求額も増えていきます。

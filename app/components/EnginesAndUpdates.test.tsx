@@ -489,7 +489,8 @@ it('groups catalogue variants by family and retains unknown models under their t
     expect(grouped[0].textContent).toContain('Night Runtime');
     expect(grouped[0].textContent).toContain('BF16');
     expect(grouped[0].textContent).toContain('Q8');
-    expect(grouped[0].parentElement?.querySelector('a[href="https://night.test/license"]')).toBeTruthy();
+    expect(grouped[0].parentElement?.querySelector('a[href="https://night.test"]')?.textContent).toBe('Night');
+    expect(grouped[0].parentElement?.querySelector('a[href="https://night.test/license"]')).toBeNull();
     const family = instrumental.querySelectorAll('ul[aria-label="Stable Audio 3"]');
     expect(family).toHaveLength(1);
     expect(family[0].previousElementSibling?.textContent).toBe('Stable Audio 3');
@@ -591,6 +592,9 @@ it('opens the engine targeted by Settings and keeps the same RVC install control
     await render();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     const model = host.querySelector('section[aria-label="Models"] [data-engine="rvc"]')!;
+    expect(model.closest('[hidden]')).toBeNull();
+    expect(model.textContent).toContain('Replaces vocals in a song. Installed separately from the voice trainer.');
+    expect(model.textContent).not.toContain('Puts another voice on a finished song.');
     expect([...model.querySelectorAll('span')].filter(node => node.textContent === 'RVC')).toHaveLength(1);
     const install = model.querySelector('button');
     expect(install?.textContent).toContain('100 MB');

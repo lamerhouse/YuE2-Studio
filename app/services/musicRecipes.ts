@@ -55,8 +55,11 @@ export type RecipeRoute = { key: string; engine: RecipeEngine; label: string; pr
 export type RecipeFamily = { value: string; label: string; routes: RecipeRoute[]; ready: boolean; experimental: boolean };
 
 export const recipeKey = (recipe: MusicRecipe) => 'recipe:' + recipe.family;
-export const recipeEngineName = (engine: RecipeEngine, recipe: MusicRecipe) =>
+// Routes without engine_key persist the original catalogue label in preferences.
+const catalogueEngineName = (engine: RecipeEngine, recipe: MusicRecipe) =>
   recipe.engine_title || recipe.engine_key || (engine === 'hotstep' ? 'HOT-Step' : engine);
+export const recipeEngineName = (engine: RecipeEngine, recipe: MusicRecipe) =>
+  engine === 'acemusic-cpp' ? 'acemusic.cpp' : catalogueEngineName(engine, recipe);
 
 /** Saved songs retain the model and runtime name even if the catalogue changes. */
 export function songRecipe(song: Song) {
@@ -69,6 +72,10 @@ export function songRecipe(song: Song) {
   return { name, label, recipe };
 }
 
+// CreatePanel groups the catalogue before building requests, even with controls
+// folded. Keep runtime slot metadata off the recipe persisted with a song.
+const flashSlots = new WeakMap<MusicRecipe, NativeProfile['adapter_slots']>();
+
 /** Multiple quants are one family, not copies of the model picker entry. */
 export function groupRecipes(audio: NativeProfile[], hotstep: NativeProfile[], acemusic: NativeProfile[] = [], bridge: NativeProfile[] = []) {
   const families = new Map<string, RecipeFamily>();
@@ -76,6 +83,7 @@ export function groupRecipes(audio: NativeProfile[], hotstep: NativeProfile[], a
     for (const profile of profiles) {
       const recipe = profile.recipe;
       if (!recipe) continue;
+      if (engine === 'hotstep' && nativeFlash(recipe)) flashSlots.set(recipe, profile.adapter_slots);
       const value = recipeKey(recipe);
       let family = families.get(value);
       if (!family) {
@@ -85,7 +93,7 @@ export function groupRecipes(audio: NativeProfile[], hotstep: NativeProfile[], a
       family.ready ||= profile.ready;
       family.experimental &&= profile.status === 'experimental';
       const label = recipeEngineName(engine, recipe);
-      const key = JSON.stringify([engine, recipe.engine_key || label]);
+      const key = JSON.stringify([engine, recipe.engine_key || catalogueEngineName(engine, recipe)]);
       let route = family.routes.find(r => r.key === key);
       if (!route) {
         route = { key, engine, label, profiles: [] };
@@ -132,11 +140,38 @@ function controllingValue(recipe: MusicRecipe, draft: RecipeParameters, key: str
   return source && recipeValue(source, draft[key] ?? source.default);
 }
 
+export function hissReductionUnavailable(recipe: MusicRecipe, draft: RecipeParameters) {
+  return recipe.family === 'ace_music' && recipe.adapter_runtime === 'flash-corpus' && recipe.adapters
+    && Boolean(controllingValue(recipe, draft, 'adapter'))
+    && recipe.fields.some(field => field?.key === 'hissy_strength');
+}
+
+function nativeFlash(recipe: MusicRecipe) {
+  return recipe.family === 'ace_music' && recipe.adapter_runtime === 'flash-server';
+}
+
+export function flashPluginField(recipe: MusicRecipe, field: RecipeField) {
+  return nativeFlash(recipe) && field.group === 'flash_plugins';
+}
+
+function hiddenPlanStrength(recipe: MusicRecipe, adapter: RecipeValue | undefined) {
+  return flashSlots.has(recipe) && (typeof adapter !== 'string' || flashSlots.get(recipe)?.[adapter] !== 'lm');
+}
+
 export function activeRecipeFields(recipe: MusicRecipe, draft: RecipeParameters) {
   const flashCorpus = recipe.adapter_runtime === 'flash-corpus';
   const rendersOffline = flashCorpus && Boolean(draft.adapter);
+  const adapter = recipe.adapters && controllingValue(recipe, draft, 'adapter');
   return recipe.fields.filter(field => {
     if (!field) return false;
+    if (field.key === 'flash_shift' && flashPluginField(recipe, field)) {
+      const scheduler = controllingValue(recipe, draft, 'flash_scheduler');
+      if (!scheduler || scheduler === 'native') return false;
+    }
+    if (nativeFlash(recipe) && field.group === 'adapter_mix'
+      && (!adapter || (field.key === 'adapter_plan' && hiddenPlanStrength(recipe, adapter)))) return false;
+    if (field.key === 'hissy_strength' && hissReductionUnavailable(recipe, draft)) return false;
+    if (field.key === 'auto_duration' && (recipe.family !== 'ace_music' || field.type !== 'boolean')) return false;
     if (field.key === 'stream' && rendersOffline) return false;
     if (field.key === 'redo' && (flashCorpus || recipe.family === 'ace_music')
       && (rendersOffline || controllingValue(recipe, draft, 'stream') !== true)) return false;
@@ -190,8 +225,10 @@ export function recipeParameters(recipe: MusicRecipe, draft: RecipeParameters = 
 }
 
 const portableRecipeKeys = new Set([
-  'generate_score', 'bpm', 'keyscale', 'timesignature', 'language', 'lm_seed', 'steps', 'sampler_mode', 'depth',
+  'auto_duration', 'generate_score', 'bpm', 'keyscale', 'timesignature', 'language', 'lm_seed', 'steps', 'sampler_mode', 'depth',
 ]);
+
+const nativePlanKeys = new Set(['plan_caption', 'plan_caption_prompt', 'plan_trigger_1', 'plan_trigger_2']);
 
 type RecipeTransferOptions = { legacy?: Record<string, unknown>; outputFormat?: string };
 
@@ -211,15 +248,39 @@ export function reuseRecipeInputs(target: MusicRecipe, source: MusicRecipe | und
   };
   for (const field of target.fields) {
     const key = field.key;
-    if (!portableRecipeKeys.has(key) && !/^(plan|abc|music)_sampling_/.test(key)) continue;
+    if (flashPluginField(target, field)) {
+      const sourceField = activeSource.get(key);
+      if (!matching || !sourceField || !flashPluginField(matching, sourceField)) continue;
+      // Plugin indices can change between catalogues; match the controlling name too.
+      if (sourceField.when?.flash_solver !== field.when?.flash_solver
+        || sourceField.when?.flash_scheduler !== field.when?.flash_scheduler) continue;
+    } else if (nativePlanKeys.has(key)) {
+      if (!matching || !nativeFlash(matching) || !nativeFlash(target)) continue;
+    } else if (key === 'duration_mode') {
+      if (matching?.family !== 'ace_music' || field.type !== 'select'
+        || (draft[key] !== 'target' && draft[key] !== 'limit')) continue;
+    } else if (!portableRecipeKeys.has(key) && !/^(plan|abc|music)_sampling_/.test(key)) continue;
     const declared = matching?.fields.some(candidate => candidate.key === key);
-    if (declared && (activeSource.get(key)?.type !== field.type || !Object.hasOwn(draft, key))) continue;
+    if (declared) {
+      const sourceField = activeSource.get(key);
+      if (!sourceField || !Object.hasOwn(draft, key)) continue;
+      if (sourceField.type !== field.type) {
+        if (target.family !== 'ace_music') continue;
+        const types = [sourceField.type, field.type];
+        const compatible = (key === 'bpm' && types.includes('integer') && types.includes('number'))
+          || (key === 'language' && types.includes('select') && types.includes('text'));
+        if (!compatible) continue;
+      }
+    }
     const raw = declared ? draft[key] : legacyValues[key];
     const numeric = field.type === 'number' || field.type === 'integer';
     if (typeof raw !== 'string' && typeof raw !== 'number' && typeof raw !== 'boolean') continue;
     if (typeof raw === 'string' && !raw.trim() && (numeric || !declared)) continue;
     const value = numeric && typeof raw === 'string' ? Number(raw) : raw;
-    const entry = { [key]: value };
+    const entry: RecipeParameters = { [key]: value };
+    if (key === 'plan_caption_prompt' && value === true && typeof draft.plan_caption === 'string') {
+      entry.plan_caption = draft.plan_caption;
+    }
     if (declared && matching && invalidFields(matching, entry, []).length) continue;
     if (!invalidFields(target, entry, []).length) parameters[key] = value;
   }
@@ -227,6 +288,7 @@ export function reuseRecipeInputs(target: MusicRecipe, source: MusicRecipe | und
   for (const key of Object.keys(parameters)) {
     if (!activeKeys.has(key)) delete parameters[key];
   }
+  if (parameters.plan_caption_prompt === true && !parameters.plan_caption) delete parameters.plan_caption_prompt;
   const seconds = Number(duration);
   const format = options.outputFormat;
   return {
@@ -241,15 +303,34 @@ export function reuseRecipeInputs(target: MusicRecipe, source: MusicRecipe | und
 export function invalidFields(recipe: MusicRecipe, parameters: RecipeParameters, adapters: string[]) {
   return recipe.fields.filter(field => {
     if (!Object.hasOwn(parameters, field.key)) return false;
+    if (nativeFlash(recipe) && field.group === 'adapter_mix' && (!recipe.adapters || !parameters.adapter)) return false;
+    if (field.key === 'adapter_plan' && hiddenPlanStrength(recipe, parameters.adapter)) return false;
     const value = parameters[field.key];
     if (recipe.family === 'ace_music') {
+      if (field.key === 'pipeline_overlap' && value === 'on' && parameters.stage_release === true) return true;
+      if (nativeFlash(recipe) && field.group === 'arrangement') {
+        if (field.key === 'bpm' && typeof value === 'number' && value !== -1 && (value < 0.08 || value > 300)) return true;
+        if (typeof value === 'string' && ['plan_caption', 'keyscale', 'timesignature'].includes(field.key)
+          && (value.includes('<think>') || value.includes('</think>') || value.includes('<|'))) return true;
+        if (typeof value === 'string' && ['keyscale', 'language', 'timesignature'].includes(field.key)) {
+          if (/[\r\n\u0085\u2028\u2029]/.test(value) || new TextEncoder().encode(value).length > 512) return true;
+          if (field.key === 'language' && value !== '' && !/^[a-zA-Z]{2,3}$/.test(value)) return true;
+        }
+        if (field.key === 'plan_caption_prompt' && value === true
+          && (typeof parameters.plan_caption !== 'string' || !parameters.plan_caption.trim())) return true;
+        if (field.key === 'plan_caption' && typeof value === 'string') {
+          const caption = value.trim();
+          if (Array.from(value).length > 2048 || /^(n\/a|none|null|~|-1)$/i.test(caption)) return true;
+        }
+      }
+      if (parameters.auto_duration === true && (field.key === 'plan' || field.key === 'music_tokens')
+        && typeof value === 'string' && value.trim()
+        && recipe.fields.some(candidate => candidate.key === 'auto_duration' && candidate.type === 'boolean')) return true;
       if (field.key === 'bpm' && value === 0) return true;
       if (field.key === 'music_tokens' && typeof value === 'string' && value.trim()) {
         const codes = value.trim().split(',');
         if (codes.length > 15000 || codes.some(code => !/^\+?\d+$/.test(code.trim()) || Number(code) >= 32768)) return true;
       }
-      if (field.key === 'plan' && typeof parameters.music_tokens === 'string'
-        && parameters.music_tokens.trim() && (typeof value !== 'string' || !value.trim())) return true;
     }
     if (field.key === 'adapter') return typeof value !== 'string' || !adapters.includes(value);
     switch (field.type) {

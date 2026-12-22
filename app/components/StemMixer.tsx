@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FailureNote, failureOf, type Failure } from './kit/ErrorNote';
+import { ErrorNote, FailureNote, failureOf, type Failure } from './kit/ErrorNote';
+import { SecondaryButton } from './kit/Buttons';
+import { stemMaster } from '../i18n/stemMaster';
 import { Notice } from './kit/Notice';
 import { Download, Pause, Play, Repeat, SlidersHorizontal } from 'lucide-react';
 import { AudioWaveform } from './AudioWaveform';
@@ -24,6 +26,8 @@ interface Props {
   mixUrl: string;
   label: (stem: string) => string;
   onDownload: (stem: string) => void;
+  onSaveMix?: (mix: { levels: Record<string, number>; pans: Record<string, number> }) => Promise<void>;
+  mixDisabled?: boolean;
   /** Opens the stem in the audio editor. */
   onEdit?: (stem: string) => void;
 }
@@ -125,8 +129,9 @@ let streamSession = 0;
 const readSeparationStatus = () => readJson<Pick<DjSeparationStatus, 'run'>>('/v1/separation/status');
 const writtenRevision = (run: DjSeparationStatus['run'], song: string) =>
   run?.done && run.stems.length > 0 && encodeURIComponent(run.song_id) === song ? run.started_ms : null;
-const LONG_TRACK_NOTICE: Record<Language, string> = {
+const LONG_TRACK_NOTICE: Record<Language | 'sl', string> = {
   de: 'Der Track ist zu lang für eine exakte Mischung – die Stems werden getrennt abgespielt.',
+  sl: 'Posnetek je predolg za natančno mešanje – steze se predvajajo ločeno.',
   ru: 'Трек слишком длинный для точного сведения — дорожки играют по отдельности.',
   en: 'The track is too long for exact mixing - stems play separately.',
   zh: '曲目太长，无法精确混音，各分轨将单独播放。',
@@ -166,10 +171,66 @@ const wavMetadata = (data: ArrayBuffer) => {
   throw new Error('WAV header has no usable format and data chunks');
 };
 
-const SLIDER = 'h-1 w-20 accent-pink-500';
-const SMALL_BUTTON = 'grid h-6 w-6 place-items-center rounded text-[10px] font-bold transition';
+const CONTROL_FOCUS = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-700 dark:focus-visible:outline-pink-300';
+const SLIDER = `h-7 min-w-0 flex-1 accent-pink-600 dark:accent-pink-400 ${CONTROL_FOCUS}`;
+const SMALL_BUTTON = `grid size-7 place-items-center rounded text-xs font-bold transition ${CONTROL_FOCUS}`;
+const ACTION_BUTTON = `${SMALL_BUTTON} hover:text-pink-700 dark:hover:text-pink-300`;
 
-export const StemMixer: React.FC<Props> = ({ stems, urlFor, mixUrl, label, onDownload, onEdit }) => {
+function SaveMix({ stems, channels, onSaveMix, mixDisabled }: {
+  stems: string[];
+  channels: Record<string, StemChannel>;
+  onSaveMix: NonNullable<Props['onSaveMix']>;
+  mixDisabled?: boolean;
+}) {
+  const { language } = useI18n();
+  const words = stemMaster[language];
+  const busy = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [savedMix, setSavedMix] = useState<Parameters<typeof onSaveMix>[0] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const mix = useMemo(() => {
+    const active = stems.map(stem => channels[stem] ?? freshChannel());
+    return {
+      levels: Object.fromEntries(stems.map((stem, index) => [stem, heardGain(active[index], active)])),
+      pans: Object.fromEntries(stems.map((stem, index) => [stem, clampPan(active[index].pan)])),
+    };
+  }, [channels, stems]);
+  const saved = savedMix !== null && stems.every(stem =>
+    savedMix.levels[stem] === mix.levels[stem] && savedMix.pans[stem] === mix.pans[stem]);
+  const audible = Object.values(mix.levels).some(level => level > 0);
+  const disabled = mixDisabled || !audible || saving;
+
+  const save = async () => {
+    if (disabled || busy.current) return;
+    busy.current = true;
+    setSaving(true);
+    setSavedMix(null);
+    setError(null);
+    try {
+      await onSaveMix(mix);
+      setSavedMix(mix);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setSaving(false);
+      busy.current = false;
+    }
+  };
+
+  return (
+    <div className="min-w-0 space-y-1 break-words text-xs text-zinc-600 dark:text-zinc-300">
+      <SecondaryButton className="max-w-full whitespace-normal" disabled={disabled} onClick={() => void save()}>
+        {saving ? words.saving : words.save}
+      </SecondaryButton>
+      <p>{words.description}</p>
+      {!audible && <p>{stems.length ? words.silent : words.empty}</p>}
+      {saved && <p role="status">{words.saved}</p>}
+      {error !== null && <ErrorNote compact text={words.failed} detail={error} onClose={() => setError(null)} />}
+    </div>
+  );
+}
+
+export const StemMixer: React.FC<Props> = ({ stems, urlFor, mixUrl, label, onDownload, onEdit, onSaveMix, mixDisabled }) => {
   const { language, t } = useI18n();
   const graph = useRef<Graph | null>(null);
   const playback = useRef<Playback | null>(null);
@@ -791,32 +852,50 @@ export const StemMixer: React.FC<Props> = ({ stems, urlFor, mixUrl, label, onDow
 
       {stems.map(stem => {
         const channel = channels[stem] ?? freshChannel();
+        const name = label(stem);
+        const volumeText = volumeDb(channel.volume);
+        const panText = panLabel(channel.pan);
         return (
-          <div key={stem} className="flex items-center gap-2 rounded-lg border border-zinc-200 px-3 py-1.5 dark:border-white/10" data-testid={`stem-row-${stem}`}>
-            <span className="w-20 shrink-0 truncate text-xs font-semibold uppercase tracking-wide text-zinc-500">{label(stem)}</span>
-            <button type="button" aria-pressed={channel.mute} aria-label={`${t('stemMixMute')}: ${label(stem)}`} title={t('stemMixMute')}
-              onClick={() => update(stem, { mute: !channel.mute })}
-              className={`${SMALL_BUTTON} ${channel.mute ? 'bg-amber-500 text-white' : 'border border-zinc-200 text-zinc-500 dark:border-white/10'}`}>M</button>
-            <button type="button" aria-pressed={channel.solo} aria-label={`${t('stemMixSolo')}: ${label(stem)}`} title={t('stemMixSolo')}
-              onClick={() => update(stem, { solo: !channel.solo })}
-              className={`${SMALL_BUTTON} ${channel.solo ? 'bg-emerald-500 text-white' : 'border border-zinc-200 text-zinc-500 dark:border-white/10'}`}>S</button>
-            <input type="range" min={0} max={2} step={0.01} value={channel.volume} aria-label={`${t('stemMixVolume')}: ${label(stem)}`} title={t('stemMixVolume')}
-              onChange={event => update(stem, { volume: Number(event.target.value) })} onDoubleClick={() => update(stem, { volume: 1 })} className={SLIDER} />
-            <span className="w-14 shrink-0 text-[10px] tabular-nums text-zinc-500">{volumeDb(channel.volume)}</span>
-            <input type="range" min={-1} max={1} step={0.01} value={channel.pan} aria-label={`${t('stemMixPan')}: ${label(stem)}`} title={t('stemMixPan')}
-              onChange={event => update(stem, { pan: Number(event.target.value) })} onDoubleClick={() => update(stem, { pan: 0 })} className={SLIDER} />
-            <span className="w-9 shrink-0 text-[10px] tabular-nums text-zinc-500">{panLabel(channel.pan)}</span>
-            <span className="flex-1" />
-            {onEdit && <button type="button" onClick={() => onEdit(stem)} className="shrink-0 text-zinc-400 hover:text-pink-500" title={t('audioEditor')} aria-label={`${t('audioEditor')}: ${label(stem)}`}>
-              <SlidersHorizontal size={15} />
-            </button>}
-            <button type="button" onClick={() => onDownload(stem)} className="shrink-0 text-zinc-400 hover:text-pink-500" title={t('stemMixSave')} aria-label={`${t('stemMixSave')}: ${label(stem)}`}>
-              <Download size={15} />
-            </button>
+          <div key={stem} className="@container rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-800 dark:border-white/10 dark:text-zinc-100" data-testid={`stem-row-${stem}`}>
+            <div className="grid grid-cols-1 items-center gap-y-1 gap-x-4 @min-[36rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{name}</span>
+                <div className="flex shrink-0 gap-1">
+                  <button type="button" aria-pressed={channel.mute} aria-label={`${t('stemMixMute')}: ${name}`} title={t('stemMixMute')}
+                    onClick={() => update(stem, { mute: !channel.mute })}
+                    className={`${SMALL_BUTTON} ${channel.mute ? 'bg-amber-400 text-zinc-950' : 'border border-zinc-300 dark:border-white/30'}`}>M</button>
+                  <button type="button" aria-pressed={channel.solo} aria-label={`${t('stemMixSolo')}: ${name}`} title={t('stemMixSolo')}
+                    onClick={() => update(stem, { solo: !channel.solo })}
+                    className={`${SMALL_BUTTON} ${channel.solo ? 'bg-emerald-400 text-zinc-950' : 'border border-zinc-300 dark:border-white/30'}`}>S</button>
+                  {onEdit && <button type="button" onClick={() => onEdit(stem)} className={ACTION_BUTTON} title={t('audioEditor')} aria-label={`${t('audioEditor')}: ${name}`}>
+                    <SlidersHorizontal size={15} />
+                  </button>}
+                  <button type="button" onClick={() => onDownload(stem)} className={ACTION_BUTTON} title={t('stemMixSave')} aria-label={`${t('stemMixSave')}: ${name}`}>
+                    <Download size={15} />
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-x-4 gap-y-1 whitespace-nowrap text-right tabular-nums @min-[20rem]:grid-cols-2">
+                <div className="flex items-center gap-2">
+                  <input type="range" min={0} max={2} step={0.01} value={channel.volume} aria-label={`${t('stemMixVolume')}: ${name}`} aria-valuetext={volumeText} title={t('stemMixVolume')}
+                    onChange={event => update(stem, { volume: Number(event.target.value) })} onDoubleClick={() => update(stem, { volume: 1 })} className={SLIDER} />
+                  <span className="w-16 shrink-0">{volumeText}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input type="range" min={-1} max={1} step={0.01} value={channel.pan} aria-label={`${t('stemMixPan')}: ${name}`} aria-valuetext={panText} title={t('stemMixPan')}
+                    onChange={event => update(stem, { pan: Number(event.target.value) })} onDoubleClick={() => update(stem, { pan: 0 })} className={SLIDER} />
+                  <span className="w-10 shrink-0">{panText}</span>
+                </div>
+              </div>
+            </div>
           </div>
         );
       })}
-      <p className="text-[11px] leading-5 text-zinc-500">{t('stemMixNote')}</p>
+      {onSaveMix ? (
+        <SaveMix key={sourceKey} stems={stems} channels={channels} onSaveMix={onSaveMix} mixDisabled={mixDisabled} />
+      ) : (
+        <p className="text-[11px] leading-5 text-zinc-500">{t('stemMixNote')}</p>
+      )}
     </div>
   );
 };

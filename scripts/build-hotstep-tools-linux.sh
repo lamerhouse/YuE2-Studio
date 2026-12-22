@@ -1,14 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 
-if (( $# < 1 || $# > 2 )) || [[ -z "$1" ]]; then
-    echo 'usage: build-hotstep-tools-linux.sh OUTPUT_DIRECTORY [cuda13|cuda12]' >&2
+if (( $# < 1 || $# > 3 )) || [[ -z "$1" ]]; then
+    echo 'usage: build-hotstep-tools-linux.sh OUTPUT_DIRECTORY [cuda13|cuda12 [SOURCE_COMMIT]]' >&2
     exit 1
+fi
+sha_pattern='^[0123456789abcdef]{40}$'
+if (( $# == 3 )) && ! [[ "$3" =~ $sha_pattern ]]; then
+    echo '[ERROR] SOURCE_COMMIT must be exactly 40 lowercase hex digits' >&2
+    exit 2
+fi
+if [[ -v YUE_BUILD_JOBS && ! $YUE_BUILD_JOBS =~ ^[1-9][0-9]*$ ]]; then
+    echo '[ERROR] YUE_BUILD_JOBS must be a positive integer' >&2
+    exit 2
 fi
 output=$(realpath -m "$1")
 profile=${2:-cuda13}
 root=$(cd "$(dirname "$0")/.." && pwd)
 source_file="$root/engines/music-train-source.json"
+midi_file="$root/engines/music-midi-source.json"
 repository=$(jq -er '.repository' "$source_file")
 commit=$(jq -er '.commit' "$source_file")
 source_dir=$(jq -er '.source_dir' "$source_file")
@@ -24,12 +34,30 @@ case "$profile" in
     cuda12)
         toolkit=${CUDA12_ROOT:-}
         architectures=$(jq -er -s '.[0].cuda12_architectures // .[1].cuda12_architectures' \
-            "$source_file" "$root/engines/music-midi-source.json")
+            "$source_file" "$midi_file")
         asset=$(jq -er '.linux_cuda12_asset' "$source_file")
         cuda_flags=(-DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets)
         ;;
     *) echo '[ERROR] the trainer build must be cuda13 or cuda12' >&2; exit 1 ;;
 esac
+if [[ ! "$asset" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo '[ERROR] the Linux asset must be a basename' >&2
+    exit 1
+fi
+if (( $# == 3 )); then
+    midi_commit=$(jq -er '.commit' "$midi_file")
+    if [[ "$commit" != "$midi_commit" ]]; then
+        echo '[ERROR] trainer and MIDI source commits differ' >&2
+        exit 1
+    fi
+    pinned=${commit:0:8}
+    if [[ ! "$commit" =~ $sha_pattern || "$asset" != *-"$pinned"-* ]]; then
+        echo '[ERROR] the Linux asset lacks the pinned commit token' >&2
+        exit 1
+    fi
+    commit=$3
+    asset=${asset/-"$pinned"-/-${commit:0:8}-}
+fi
 if [[ $(uname -sm) != 'Linux x86_64' || $(getconf GNU_LIBC_VERSION) != 'glibc 2.35' ]]; then
     echo '[ERROR] build the trainer on Ubuntu 22.04 x86_64 (glibc 2.35)' >&2
     exit 1
@@ -99,6 +127,17 @@ if (( ${#tools[@]} > 1 )); then
     install -m 755 "$build/flash-corpus" "$package/flash-corpus"
 fi
 find "$build" -name 'libggml*.so*' -exec cp -a -t "$package" -- {} +
+for library in "$package"/libggml*.so*; do
+    if [[ -L "$library" ]]; then
+        if ! resolved=$(realpath -e -- "$library") || [[ ${resolved%/*} != "$package" || ! -f "$resolved" ]]; then
+            echo "[ERROR] ggml link must resolve to a regular file in the package: $library" >&2
+            exit 1
+        fi
+    elif [[ -e "$library" && ! -f "$library" ]]; then
+        echo "[ERROR] expected a regular ggml library: $library" >&2
+        exit 1
+    fi
+done
 if [[ ! -f "$package/libggml-cuda.so" ]]; then
     echo '[ERROR] the trainer build did not produce the ggml CUDA backend' >&2
     exit 1
@@ -127,7 +166,7 @@ cp "$checkout/$source_dir/LICENSE" "$package/LICENSE-HOT-Step.txt"
 cp "$ggml/LICENSE" "$package/LICENSE-ggml.txt"
 
 archive="$output/$asset"
-tar -czf "$work/$asset" -C "$package" .
+tar --dereference --hard-dereference -czf "$work/$asset" -C "$package" .
 bytes=$(stat -c %s "$work/$asset")
 sha256=$(sha256sum < "$work/$asset")
 mv -f -- "$work/$asset" "$archive"

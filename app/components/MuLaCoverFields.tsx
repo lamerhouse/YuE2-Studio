@@ -1,8 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ErrorNote } from './kit/ErrorNote';
 import { useI18n } from '../context/I18nContext';
-import { SoundSource } from './kit/SoundSource';
-import { LibrarySongPicker } from './LibrarySongPicker';
+import { SoundSource, type SoundPick } from './kit/SoundSource';
 
 export const mulaCoverTitle = (language: string) => (strings[language as keyof typeof strings] ?? strings.en).original;
 
@@ -15,6 +14,7 @@ const strings = {
   pt: { original: 'Canção original', choose: 'Escolha na biblioteca', install: 'Instalar reamostrador', installing: 'Instalando reamostrador…', error: 'Não foi possível instalar o reamostrador do MuLaCover.', license: 'Termos de uso não comercial dos pesos e das saídas' },
   hu: { original: 'Eredeti dal', choose: 'Válassz a könyvtárból', install: 'Újramintavételező telepítése', installing: 'Újramintavételező telepítése…', error: 'Nem sikerült telepíteni a MuLaCover újramintavételezőjét.', license: 'A súlyok és a kimenetek nem kereskedelmi felhasználási feltételei' },
   de: { original: 'Originalsong', choose: 'Aus der Bibliothek wählen', install: 'Resampler installieren', installing: 'Resampler wird installiert …', error: 'Der MuLaCover-Resampler konnte nicht installiert werden.', license: 'Nicht-kommerzielle Bedingungen für Gewichte und Ergebnisse' },
+  sl: { original: 'Izvirna pesem', choose: 'Izberite iz knjižnice', install: 'Namesti prevzorčevalnik', installing: 'Nameščam prevzorčevalnik …', error: 'Prevzorčevalnika MuLaCover ni bilo mogoče namestiti.', license: 'Nekomercialni pogoji za uteži in rezultate' },
   it: { original: 'Brano originale', choose: 'Scegli dalla libreria', install: 'Installa il resampler', installing: 'Installazione del resampler…', error: 'Impossibile installare il resampler di MuLaCover.', license: 'Termini non commerciali per pesi e risultati' },
 };
 
@@ -29,6 +29,10 @@ type Props = {
 export function MuLaCoverFields({ value, onChange, onInstall, missingSoxr, controlClassName }: Props) {
   const { language } = useI18n();
   const text = strings[language];
+  const [localPick, setLocalPick] = useState<SoundPick | null>(null);
+  useEffect(() => {
+    if (localPick && localPick.songId !== value) setLocalPick(null);
+  }, [localPick, value]);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<{ detail: string; status?: number } | null>(null);
 
@@ -53,13 +57,12 @@ export function MuLaCoverFields({ value, onChange, onInstall, missingSoxr, contr
   return (
     <div className="space-y-2">
       <SoundSource place="mulacover" label={text.original} showLabel={false}
-        value={value ? { songId: value, title: '', origin: 'library' } : null}
+        value={localPick?.songId === value ? localPick : value ? { songId: value, title: '', origin: 'library' } : null}
         onChange={pick => {
+          setLocalPick(pick?.origin === 'library' ? null : pick);
           const score = pick?.song?.generationParams?.abc;
           onChange(pick?.songId ?? '', typeof score === 'string' ? score : '');
         }} />
-      <a className="text-xs underline" target="_blank" rel="noreferrer"
-        href="https://github.com/HeartMuLa/MuLaCover/blob/e27fa7fa0da7c9817879cc6210cc5693f9327946/MODEL_LICENSE">{text.license}</a>
       {missingSoxr && <div>
         <button type="button" className="text-xs underline disabled:opacity-50" disabled={installing}
           onClick={() => void install()}>{installing ? text.installing : text.install}</button>

@@ -5,6 +5,8 @@
 import { existsSync, openSync, readFileSync, readSync, closeSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { applyUmsDonate } from './ums-donate.mjs';
+import { renderFlashStart } from './flash-start.mjs';
 import { HU_SITE, ORDER, SAMPLES, SETS, STRINGS } from '../docs/site/strings.mjs';
 import { STUDIO } from '../docs/site/studio.mjs';
 import { GALLERY as GALLERY_BY_LANGUAGE, GALLERY_NAMES } from '../docs/site/gallery.mjs';
@@ -21,12 +23,18 @@ const { donatePage: sharedDonatePage, syncDonateImages } = await import(pathToFi
 const GALLERY = { ...GALLERY_BY_LANGUAGE, hu: HU_SITE.gallery };
 
 // The studio family as tabs over the page: the same language on each site, English where a site lacks it.
-const FAMILY_LANGUAGES = ['en', 'ru', 'zh', 'ja', 'ko'];
 const FAMILY = [
-  ['yue2', NAME, 'https://timoncool.github.io/YuE2-Studio/', ORDER],
-  ['minimax', 'MiniMax Music3 Studio', 'https://timoncool.github.io/MiniMax-Music3-Studio/', FAMILY_LANGUAGES],
-  ['ace', 'ACE-Step Studio', 'https://timoncool.github.io/ACE-Step-Studio/', FAMILY_LANGUAGES],
+  ['art', 'Art Studio', 'https://timoncool.github.io/art-studio/'],
+  ['speech', 'Speech Studio', 'https://timoncool.github.io/speech-studio/'],
+  ['dub', 'Dub Studio', 'https://timoncool.github.io/dub-studio/'],
+  ['yue2', 'Ultimate Music Studio', 'https://timoncool.github.io/YuE2-Studio/'],
 ];
+function studioPath(id, lang) {
+  const common = ['en', 'ru', 'zh', 'es', 'pt', 'fr'];
+  if (id === 'dub') return '?lang=' + (common.includes(lang) ? lang : 'en');
+  const supported = id === 'yue2' ? ['en', 'ru', 'zh', 'ja', 'ko', 'pt', 'hu'] : common;
+  return lang !== 'en' && supported.includes(lang) ? file(lang) : '';
+}
 
 // The questions every studio answers the same way; the answers come from the studio's own strings.
 const WORDS = {
@@ -95,6 +103,12 @@ function firstSentence(text) {
   return cut ?? text;
 }
 
+function flashStart(lang) {
+  const name = lang === 'en' ? 'README.md' : `README.${lang}.md`;
+  const source = readFileSync(join(docs, '..', name), 'utf8');
+  return renderFlashStart(source, name, REPO, escape);
+}
+
 function page(lang) {
   const s = STRINGS[lang];
   const w = WORDS[lang];
@@ -113,7 +127,7 @@ function page(lang) {
     `<link rel="alternate" hreflang="x-default" href="${pageUrl('en')}" />`,
   ].join('\n');
   const family = FAMILY
-    .map(([id, label, url, languages]) => `    <a href="${url}${lang === 'en' || !languages.includes(lang) ? '' : file(lang)}"${id === STUDIO.id ? ' aria-current="page"' : ''}>${label}</a>`)
+    .map(([id, label, url]) => `    <a href="${url}${studioPath(id, lang)}"${id === STUDIO.id ? ' aria-current="page"' : ''}>${label}</a>`)
     .join('\n');
   const nav = ORDER
     .map((code) => `      <a href="${file(code)}" hreflang="${code}"${code === lang ? ' aria-current="page"' : ''}>${escape(STRINGS[code].label)}</a>`)
@@ -328,6 +342,7 @@ ${speed}  <section id="start">
     <ol class="steps">
 ${steps}
     </ol>
+    ${flashStart(lang)}
     <div class="cta">${download}</div>
   </section>
 
@@ -441,6 +456,7 @@ console.log(`[OK] docs/donate.html, docs/donate-img (${syncDonateImages(docs).le
 // The same donation block on GitHub: the Sponsor button, DONATE.<lang>.md and the README widget.
 const { writeGithubDonate, readmesOf } = await import(pathToFileURL(join(dirname(DONATE_MODULE), 'github.mjs')).href);
 const github = writeGithubDonate(join(docs, '..'), { donatePage: `${SITE}donate.html`, readmes: readmesOf(join(docs, '..')) });
+applyUmsDonate(join(docs, '..'));
 console.log(`[OK] .github/FUNDING.yml, DONATE (${github.langs.join(', ')}), README donation widget`);
 
 // The sitemap names every language of the page and ties them together, as the pages do.

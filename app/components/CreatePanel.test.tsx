@@ -18,7 +18,7 @@ import { toolResultStrings } from '../i18n/toolResult';
 import { voicesPageStrings } from '../i18n/voicesPage';
 import { yue2 } from '../i18n/yue2';
 import { toolDevicesFixture } from './toolDevicesFixture';
-import { DraftConflict, DraftStoreError, setDraftStoreForTests, type DraftStore, type ScoreDraft } from '../services/scoreEditorDraft';
+import { DraftConflict, DraftStoreError, ScoreDraftSession, setDraftStoreForTests, type DraftStore, type ScoreDraft } from '../services/scoreEditorDraft';
 
 const bridgeCommands = new Map<string, (args: Record<string, unknown>) => unknown>();
 const composeScore = vi.fn();
@@ -36,6 +36,9 @@ let configured = false;
 let assistantAvailable = false;
 let librarySongs: Song[] = [];
 let setupExtras: Record<string, unknown> = {};
+let setupReadFailed = false;
+let libraryUnavailable = false;
+let libraryReadFailed = false;
 let useRealScoreSoundSource = false;
 vi.mock('../context/I18nContext', async original => ({
   ...await original<typeof import('../context/I18nContext')>(),
@@ -45,13 +48,14 @@ vi.mock('../context/I18nContext', async original => ({
 }));
 vi.mock('../services/studioQueries', async original => ({
   ...await original<typeof import('../services/studioQueries')>(),
-  useLibrarySongs: vi.fn(() => ({ data: librarySongs })),
+  useLibrarySongs: vi.fn(() => ({ data: libraryUnavailable ? undefined : librarySongs,
+    isError: libraryReadFailed, error: libraryReadFailed ? new Error('offline') : null })),
   SELF_READ: {},
   libraryChanged: vi.fn(),
   useActivity: () => ({ data: [] }),
   useAssistantStatus: () => ({ data: { available: assistantAvailable } }),
   setupStatusChanged: vi.fn(),
-  useSetupStatus: () => ({ isError: false, data: { ready, engine_ready: ready && !enginePaused, engine_paused: enginePaused, ...setupExtras } }),
+  useSetupStatus: () => ({ isError: setupReadFailed, data: { ready, engine_ready: ready && !enginePaused, engine_paused: enginePaused, ...setupExtras } }),
   useOpenRouterSettings: () => ({ data: { configured } }),
 }));
 vi.mock('../services/mcpBridge', () => ({
@@ -115,7 +119,10 @@ vi.mock('./midi/MidiEditor', () => ({
 }));
 vi.mock('./MidiImportDialog', () => ({
   MidiImportDialog: ({ initial, initialFile, onOpen }: React.ComponentProps<typeof import('./MidiImportDialog')['MidiImportDialog']>) =>
-    <div role="dialog" aria-label="MIDI import">{initial?.name ?? initialFile?.name}
+    <div role="dialog" aria-label="MIDI import">{initialFile?.name}
+      {initial && <button onClick={() => onOpen({
+        abc: 'X:1\nK:D\nDEFG|', lyrics: null, summary: '', mode: 'full',
+      })}>{initial.name}</button>}
       {initialFile && <button onClick={() => onOpen({
         abc: 'X:1\nK:D\nDEFG|', lyrics: null, summary: '', mode: 'full',
         editorMidi: initialFile.name === 'precise.mid' ? smf(0xff, 0x51, 3, 7, 0xa1, 0xff) : undefined,
@@ -186,6 +193,9 @@ beforeEach(() => {
   assistantAvailable = false;
   librarySongs = [];
   setupExtras = {};
+  setupReadFailed = false;
+  libraryUnavailable = false;
+  libraryReadFailed = false;
   useRealScoreSoundSource = false;
   localStorage.clear();
   // the logic below works in cards a person would have opened; folding itself has its own test
@@ -212,13 +222,15 @@ afterEach(() => {
 
 const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
-type PanelProps = Pick<React.ComponentProps<typeof CreatePanel>, 'musicEngine' | 'onMusicEngineChange' | 'onOpenEngines' | 'onCancelJob' | 'activeJobCount' | 'queueBusy' | 'generationPaused'> & Partial<Pick<React.ComponentProps<typeof CreatePanel>, 'playlists' | 'playlistId' | 'onChoosePlaylist'>> & { initialData?: React.ComponentProps<typeof CreatePanel>['initialData']; visible?: boolean; request?: React.ComponentProps<typeof CreatePanel>['request']; onGenerate?: (request: YueRequest) => void };
+type PanelProps = Pick<React.ComponentProps<typeof CreatePanel>, 'onGenerateFlashStream' | 'onScoreEditorOpened' | 'musicEngine' | 'onMusicEngineChange' | 'onOpenEngines' | 'onCancelJob' | 'activeJobCount' | 'queueBusy' | 'generationPaused'> & Partial<Pick<React.ComponentProps<typeof CreatePanel>, 'playlists' | 'playlistId' | 'onChoosePlaylist'>> & { initialData?: React.ComponentProps<typeof CreatePanel>['initialData']; visible?: boolean; request?: React.ComponentProps<typeof CreatePanel>['request']; onGenerate?: (request: YueRequest) => void };
 function ScoreQueueTestPanel(props: PanelProps) {
   const queueBusy = props.queueBusy ?? Boolean(props.activeJobCount);
   const queuedScoreComposition = useScoreCompositionQueue(queueBusy, true);
   return (
     <Activity mode={props.visible === false ? 'hidden' : 'visible'}>
       <CreatePanel musicEngine={props.musicEngine} onMusicEngineChange={props.onMusicEngineChange} onOpenEngines={props.onOpenEngines} onCancelJob={props.onCancelJob} onGenerate={props.onGenerate ?? (request => sent.push(request))} isGenerating={Boolean(props.activeJobCount)} queueBusy={queueBusy} queuedScoreComposition={queuedScoreComposition} activeJobCount={props.activeJobCount} request={props.request} initialData={props.initialData ?? null}
+        onScoreEditorOpened={props.onScoreEditorOpened}
+        onGenerateFlashStream={props.onGenerateFlashStream}
         generationPaused={props.generationPaused} playlists={props.playlists ?? []} onCreatePlaylist={async () => null} playlistId={props.playlistId ?? ''} onChoosePlaylist={props.onChoosePlaylist ?? (() => undefined)} />
     </Activity>
   );
@@ -887,6 +899,63 @@ describe('pauses between repeated generations (#261)', () => {
   });
 });
 
+describe('Create form project selection', () => {
+  const playlists = [{ id: 'work', name: 'Work' }, { id: '7', name: 'Record', kind: 'album' as const }];
+
+  it.each(['local', 'minimaxmusic-cpp'] as const)('sends the controlled project on %s', async musicEngine => {
+    if (musicEngine === 'minimaxmusic-cpp') {
+      vi.mocked(fetch).mockImplementation(async url => Response.json(url === '/v1/music/native/minimaxmusic-cpp/profiles' ? {
+        engine: 'minimaxmusic-cpp', engine_installed: true,
+        profiles: [{ id: 'quality-q8', label: 'Quality', ready: true, missing: [], recommended: true }],
+      } : {}));
+    }
+    const onChoosePlaylist = vi.fn();
+    const render = (playlistId: string, available = playlists) =>
+      act(() => root.render(panel({ musicEngine, playlists: available, playlistId, onChoosePlaylist })));
+    render('');
+    await flush();
+    const label = musicEngine === 'local' ? 'styleCardTitle' : 'Global metadata';
+    type(field(`textarea[aria-label="${label}"]`)!, 'Quiet folk');
+
+    for (const playlist_id of ['work', '7', '']) {
+      act(() => { bridgeCommands.get('create_set')!({ fields: { playlist_id } }); });
+      expect(onChoosePlaylist).toHaveBeenCalledExactlyOnceWith(playlist_id);
+      onChoosePlaylist.mockClear();
+      render(playlist_id);
+      act(() => { bridgeCommands.get('create_set')!({ fields: { lyrics: 'Stay until morning' } }); });
+      expect(onChoosePlaylist).not.toHaveBeenCalled();
+      expect(bridgeCommands.get('create_get')!({})).toMatchObject({ fields: { playlist_id } });
+      const index = sent.length;
+      click(buttonNamed('create')!);
+      expect(sent).toHaveLength(index + 1);
+      if (playlist_id) expect(sent[index].playlist_id).toBe(playlist_id);
+      else expect(sent[index]).not.toHaveProperty('playlist_id');
+    }
+    render('work', [playlists[1]]);
+    expect(bridgeCommands.get('create_get')!({})).toMatchObject({ fields: { playlist_id: '' } });
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(4);
+    expect(sent[3]).not.toHaveProperty('playlist_id');
+  });
+
+  it('rejects invalid projects and inherited field names before applying any changes', async () => {
+    const onChoosePlaylist = vi.fn();
+    act(() => root.render(panel({ playlists, playlistId: 'work', onChoosePlaylist })));
+    await flush();
+    type(field('textarea[aria-label="lyrics"]')!, 'Original');
+    act(() => {
+      for (const playlist_id of [null, 7, ['work'], { id: 'work' }, 'Work', ' work ', 'deleted']) {
+        expect(() => bridgeCommands.get('create_set')!({ fields: { lyrics: 'Changed', playlist_id } }))
+          .toThrow(/playlist_list.*""/);
+      }
+      expect(() => bridgeCommands.get('create_set')!({ fields: { lyrics: 'Changed', playlist_id: '7', constructor: 'bad' } }))
+        .toThrow(/Unknown fields: constructor/);
+    });
+    expect(onChoosePlaylist).not.toHaveBeenCalled();
+    expect(bridgeCommands.get('create_get')!({})).toMatchObject({ fields: { lyrics: 'Original', playlist_id: 'work' } });
+  });
+});
+
 describe('automatic Create submissions', () => {
   const enableContinuous = () => {
     click(host.querySelector('button[aria-label="More: create without stopping"]')!);
@@ -1477,7 +1546,15 @@ describe('Create score card', () => {
     expect(host.textContent).toContain('scoreEmptyTitle');
     expect(host.textContent).not.toContain('scoreEmptyHint');
     expect(abcField()).toBeNull();
-    expect(buttonNamed('composeScore')).toBeDefined();
+    const compose = buttonNamed('composeScore');
+    expect(compose).toBeDefined();
+    expect([...host.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'composeScore')).toEqual([compose]);
+    expect(compose!.classList.contains('bg-linear-to-r')).toBe(true);
+    const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+    let title = walker.nextNode();
+    while (title && title.textContent !== 'scoreEmptyTitle') title = walker.nextNode();
+    expect(title).not.toBeNull();
+    expect(compose!.compareDocumentPosition(title!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     click(buttonNamed('scoreOwnMelodyMenu')!);
     expect([...document.querySelectorAll<HTMLElement>('[data-score-card-menu] [role="menuitem"]')].map(item => item.dataset.value))
       .toEqual(['mic', 'track', 'midi', 'abc', 'bed']);
@@ -1774,6 +1851,124 @@ describe('Create score card', () => {
       await act(async () => { await editor.onApply(abc, null, midi); });
       click(buttonNamed('close editor')!);
     };
+
+    it.each(['close', 'apply'])('consumes a library edit once across %s and panel remount (#770)', async action => {
+      draft();
+      const opened = vi.fn();
+      function LibraryAction({ instance }: { instance: number }) {
+        const [request, setRequest] = React.useState<PanelProps['request']>({ id: 1, kind: 'score', abc: another, edit: true });
+        return <>
+          <button onClick={() => setRequest({ id: 2, kind: 'score', abc: another, edit: true })}>edit again</button>
+          <ScoreQueueTestPanel key={instance} request={request} onScoreEditorOpened={id => {
+            opened(id);
+            setRequest(current => current?.id === id ? null : current);
+          }} />
+        </>;
+      }
+      act(() => root.render(<React.StrictMode><LibraryAction instance={1} /></React.StrictMode>));
+      await flush();
+      expect(lastEditor().abc).toBe(another);
+      expect(opened.mock.calls).toEqual([[1]]);
+      if (action === 'apply') {
+        await act(async () => { await lastEditor().onApply(applied, null, smf(1, 2)); });
+      }
+      click(buttonNamed('close editor')!);
+      await flush();
+      expect(buttonNamed('close editor')).toBeUndefined();
+      const renders = editorSources.length;
+      act(() => root.render(<React.StrictMode><LibraryAction instance={2} /></React.StrictMode>));
+      await flush();
+      expect(editorSources).toHaveLength(renders);
+      expect(notation()).toBe(action === 'apply' ? applied : another);
+      expect(draftRecord.current?.abc).toBe(action === 'apply' ? applied : another);
+      click(buttonNamed('edit again')!);
+      await flush();
+      expect(buttonNamed('close editor')).toBeDefined();
+      expect(lastEditor().abc).toBe(another);
+      expect(opened.mock.calls).toEqual([[1], [2]]);
+    });
+
+    it('keeps the active editor and its draft until confirmed close, then opens only the latest request (#770)', async () => {
+      draft();
+      const opened = vi.fn();
+      const requestEdit = (id: number, abc: string) => {
+        act(() => root.render(panel({ request: { id, kind: 'score', abc, edit: true }, onScoreEditorOpened: opened })));
+      };
+      requestEdit(1, opening);
+      await flush();
+      const dialog = host.querySelector('[aria-label="MIDI editor"]');
+      expect(dialog).not.toBeNull();
+      const active = lastEditor();
+      requestEdit(2, completed);
+      await flush();
+      requestEdit(3, another);
+      await flush();
+      expect(host.querySelector('[aria-label="MIDI editor"]')).toBe(dialog);
+      expect(lastEditor().abc).toBe(opening);
+      expect(notation()).toBe(opening);
+      expect(opened.mock.calls).toEqual([[1]]);
+      await act(async () => { await active.onApply(applied, null, smf(3)); });
+      expect(draftRecord.current?.abc).toBe(applied);
+      click(buttonNamed('close editor')!);
+      await flush();
+      expect(lastEditor().abc).toBe(another);
+      expect(opened.mock.calls).toEqual([[1], [3]]);
+    });
+
+    it('opens a new library score after changing engines unmounts the active editor (#770)', async () => {
+      draft();
+      const opened = vi.fn();
+      function LibraryAction({ id }: { id: number }) {
+        const [engine, select] = React.useState<PanelProps['musicEngine']>('local');
+        return <>
+          <button onClick={() => select('openrouter')}>switch engine</button>
+          <ScoreQueueTestPanel musicEngine={engine} onMusicEngineChange={select}
+            request={{ id, kind: 'score', abc: id === 1 ? opening : another, edit: true }}
+            onScoreEditorOpened={opened} />
+        </>;
+      }
+      act(() => root.render(<LibraryAction id={1} />));
+      await flush();
+      expect(lastEditor().abc).toBe(opening);
+      click(buttonNamed('switch engine')!);
+      await flush();
+      expect(buttonNamed('close editor')).toBeUndefined();
+      act(() => root.render(<LibraryAction id={2} />));
+      await flush();
+      expect(buttonNamed('close editor')).toBeDefined();
+      expect(lastEditor().abc).toBe(another);
+      expect(opened.mock.calls).toEqual([[1], [2]]);
+    });
+
+    it('ignores a late library base after a manual opening and close (#770)', async () => {
+      draft();
+      act(() => root.render(panel({})));
+      await flush();
+      const opened = vi.fn();
+      let release!: () => void;
+      const delayed = new Promise<void>(resolve => { release = resolve; });
+      const original = ScoreDraftSession.prototype.base;
+      const read = vi.spyOn(ScoreDraftSession.prototype, 'base').mockImplementationOnce(async function (this: ScoreDraftSession) {
+        const base = await original.call(this);
+        await delayed;
+        return base;
+      });
+      try {
+        act(() => root.render(panel({ request: { id: 1, kind: 'score', abc: another, edit: true }, onScoreEditorOpened: opened })));
+        await flush();
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(opened).not.toHaveBeenCalled();
+        expect((await openEditor()).abc).toBe(another);
+        expect(opened.mock.calls).toEqual([[1]]);
+        click(buttonNamed('close editor')!);
+        release();
+        await flush();
+        expect(buttonNamed('close editor')).toBeUndefined();
+        expect(opened.mock.calls).toEqual([[1]]);
+      } finally {
+        read.mockRestore();
+      }
+    });
 
     it('keeps a locally applied MIDI and both exact seeds across genre and lyric edits', async () => {
       draft({ lyrics: 'Original words' });
@@ -2779,13 +2974,22 @@ it('submits the same MuLaCover reference after switching engines in either direc
   await flush();
   choose('Original song', 'first-recording');
   click(buttonNamed('create')!);
-  expect(sent[0]).toMatchObject({ music_source: { kind: 'audio_cpp', model: 'mulacover' }, cover_of: 'first-recording' });
+  expect(sent[0]).toMatchObject({ music_source: { kind: 'audio_cpp', model: 'mulacover' }, cover_of: 'first-recording', style: '' });
   expect(sent[0]).not.toHaveProperty('abc');
   chooseEngine('hotstep');
   await flush();
   expect(select('Original song').value).toBe('First');
+  for (const style of ['', '   ', ',']) {
+    act(() => { bridgeCommands.get('create_set')?.({ fields: { style } }); });
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    expect(host.textContent).toContain('Describe the cover style, for example rock or jazz.');
+    expect(document.activeElement?.getAttribute('data-create-field')).toBe('style');
+  }
+  act(() => { bridgeCommands.get('create_set')?.({ fields: { style: 'rock' } }); });
   click(buttonNamed('create')!);
   expect(sent[1]).toMatchObject({
+    style: 'rock', lyrics: '',
     music_source: { kind: 'native', engine: 'hotstep', model: 'heartmula-mulacover' }, cover_of: 'first-recording', abc: firstScore,
   });
   choose('Original song', 'second-recording');
@@ -2800,6 +3004,21 @@ it('submits the same MuLaCover reference after switching engines in either direc
   await flush();
   click(buttonNamed('create')!);
   expect(sent[3]).toMatchObject({ cover_of: 'second-recording', abc: secondScore });
+
+  const style = 'я'.repeat(2048);
+  const lyrics = 'а'.repeat(16383) + '\r\nx';
+  act(() => { bridgeCommands.get('create_set')?.({ fields: { style: style + 'x' } }); });
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(4);
+  expect(host.textContent).toContain('Shorten the style description to 4096 bytes.');
+  act(() => { bridgeCommands.get('create_set')?.({ fields: { style: style + ', ', lyrics: lyrics + 'x' } }); });
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(4);
+  expect(host.textContent).toContain('Shorten the lyrics to 32768 bytes.');
+  expect(document.activeElement?.getAttribute('data-create-field')).toBe('lyrics');
+  act(() => { bridgeCommands.get('create_set')?.({ fields: { lyrics: ' ' + lyrics + ' ' } }); });
+  click(buttonNamed('create')!);
+  expect(sent[4]).toMatchObject({ style, lyrics: lyrics.replace('\r\n', '\n'), cover_of: 'second-recording', abc: secondScore });
 });
 
 it('edits the same style and lyrics drafts full screen, remembers zoom and never submits from the editor', async () => {
@@ -2902,6 +3121,70 @@ it('opens the Re-back source in YuE2 instrumental mode with its existing score, 
   expect(sent).toHaveLength(0);
 });
 
+it.each([
+  { start: 17.5, end: 24, offset: 15.5, contextStart: 2, seconds: 28 },
+  { start: 15, end: 595, offset: 15, contextStart: 0, seconds: 600 },
+])('keeps YuE2 editing and seeds in the scroll body and confirms a $seconds second draft', async ({ start, end, offset, contextStart, seconds }) => {
+  librarySongs = [{ id: 'first', title: 'First take', audioUrl: '/song.wav', durationSeconds: end,
+    ditModel: 'yue2-cpp', nativeReplayAvailable: true } as Song];
+  vi.stubGlobal('AudioContext', class {
+    async decodeAudioData() { return { duration: end, getChannelData: () => new Float32Array(160) }; }
+    async close() {}
+  });
+  act(() => root.render(panel({})));
+  await flush();
+  const details = [...host.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent === 'Replace a phrase')!;
+  expect(details.open).toBe(false);
+  const body = details.closest('.overflow-y-auto')!;
+  expect(body.contains(details.previousElementSibling)).toBe(true);
+  expect(details.previousElementSibling?.textContent).toContain('Continue a YuE2 excerpt');
+  expect(details.nextElementSibling?.querySelector('[aria-label="randomizeSeed"]')).toBeTruthy();
+  expect(details.closest('footer')).toBeNull();
+  const lyrics = field('textarea[aria-label="lyrics"]')!;
+  type(lyrics, 'Old words');
+  type(field('textarea[aria-label="styleCardTitle"]')!, 'folk');
+  click(details.querySelector('summary')!);
+  await flush();
+  click(listField('Original song')!);
+  click([...document.querySelectorAll<HTMLElement>('[role="listbox"][aria-label="Original song"] [role="option"]')]
+    .find(option => option.title === 'First take\nfirst')!);
+  const buttons = (name: string) => [...details.querySelectorAll('button')].filter(button => button.textContent === name);
+  click(buttons('Select phrase')[0]);
+  await flush();
+  type(details.querySelector<HTMLInputElement>('input[type=range]')!, String(start));
+  click(buttons('Keep this piece')[0]);
+  expect(details.querySelector<HTMLInputElement>('input[type=number]')!.valueAsNumber).toBe(offset);
+  type(details.querySelector('textarea')!, 'New line');
+  click(buttons('Fill in form')[0]);
+  click(buttons('cancel')[0]);
+  expect(lyrics.value).toBe('Old words');
+  click(buttons('Fill in form')[0]);
+  type(details.querySelector('textarea')!, '   ');
+  expect(buttons('Fill in form')).toHaveLength(1);
+  expect(buttons('Fill in form')[0].disabled).toBe(true);
+  expect(lyrics.value).toBe('Old words');
+  type(details.querySelector('textarea')!, 'New line');
+  const confirmDraft = () => {
+    click(buttons('Fill in form')[0]);
+    click(buttons('Fill in form')[1]);
+  };
+  const ready = 'The form is filled in.';
+  confirmDraft();
+  expect(details.textContent).toContain(ready);
+  type(lyrics, 'Edited in the form');
+  expect(details.textContent).not.toContain(ready);
+  confirmDraft();
+  expect(details.textContent).toContain(ready);
+  click([...details.previousElementSibling!.querySelectorAll('button')].find(button => button.textContent === 'remove')!);
+  expect(details.textContent).not.toContain(ready);
+  confirmDraft();
+  expect(lyrics.value).toBe('New line');
+  expect(sent).toHaveLength(0);
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ lyrics: 'New line', duration_seconds: seconds,
+    artist_reference: { song_id: 'first', start_seconds: contextStart, length_seconds: 15 } });
+});
+
 it('sends a local excerpt as a continuation without leaking its saved name or id', async () => {
   librarySongs = [{
     id: 'clip-source', title: 'First take', audioUrl: '/test.wav', durationSeconds: 12,
@@ -2924,6 +3207,95 @@ it('sends a local excerpt as a continuation without leaking its saved name or id
   click(save);
   click(buttonNamed('create')!);
   expect(sent.at(-1)?.artist_reference).toEqual({ song_id: 'clip-source', start_seconds: 2, length_seconds: 10 });
+});
+
+it('withholds tokenizer controls when a failed setup refresh retains an old job', async () => {
+  librarySongs = [{ id: 'voice', title: 'My recording', ditModel: 'imported-audio', fromPerson: true,
+    audioUrl: '/voice.wav' } as Song];
+  const job = { id: 'mine', status: 'downloading', component_ids: ['tokenizer-q8'],
+    downloaded_bytes: 10, total_bytes: 100, error: null };
+  const request = vi.fn(async (url: string) => url === '/setup/download'
+    ? Response.json(job, { status: 202 }) : Response.json({}));
+  vi.stubGlobal('fetch', request);
+  setupExtras = { audio_tokenizer: { ready: false, missing_bytes: 100 } };
+  const render = async () => {
+    act(() => root.render(panel({})));
+    await flush();
+  };
+  await render();
+  const section = [...host.querySelectorAll('details')].find(el => el.textContent?.includes('Prepare recordings'))!;
+  click(section.querySelector('summary')!);
+  const control = (label: string) => [...section.querySelectorAll('button')].find(b => b.textContent?.includes(label));
+  click(control('Prepare recordings')!);
+  await flush();
+  setupExtras.active = job;
+  await render();
+  expect(control('cancel')?.disabled).toBe(false);
+  setupReadFailed = true;
+  await render();
+  expect(control('cancel')).toBeUndefined();
+  expect(control('Prepare recordings')).toBeUndefined();
+  expect(request.mock.calls.some(([url]) => url.startsWith('/setup/cancel'))).toBe(false);
+  setupReadFailed = false;
+  await render();
+  expect(control('cancel')?.disabled).toBe(false);
+});
+
+it('keeps an imported excerpt selected but blocks creation while its tokenizer or source is unavailable', async () => {
+  const recording = { id: 'voice', title: 'My recording', ditModel: 'imported-audio', fromPerson: true,
+    durationSeconds: 14, audioUrl: 'https://external.invalid/file.wav' } as Song;
+  librarySongs = [recording];
+  const render = async (ready: boolean) => {
+    setupExtras = { audio_tokenizer: { ready, missing_bytes: ready ? 0 : 2000 } };
+    act(() => root.render(panel({})));
+    await flush();
+  };
+  await render(true);
+  type(field('textarea[aria-label="styleCardTitle"]')!, 'indie');
+  type(field('textarea[aria-label="lyrics"]')!, 'Swallow the sun');
+  const section = [...host.querySelectorAll('details')].find(el => el.textContent?.includes('Continue an excerpt in YuE2'))!;
+  click(section.querySelector('summary')!);
+  type(section.querySelector('input[maxlength="100"]')!, 'Private name');
+  pickSong('YuE2 song or imported recording', 'My recording');
+  type(section.querySelector('input[max="360"]')!, '4');
+  libraryReadFailed = true;
+  await render(true);
+  expect(section.querySelector('[role=combobox]')).toBeNull();
+  expect([...section.querySelectorAll('button')].some(button => button.textContent === 'save')).toBe(false);
+  expect(section.textContent).toContain('The library is unavailable.');
+  libraryReadFailed = false;
+  await render(true);
+  click([...section.querySelectorAll('button')].find(button => button.textContent === 'save')!);
+  libraryReadFailed = true;
+  await render(true);
+  expect(section.querySelector('summary')?.textContent).toContain('Private name');
+  expect(section.textContent).toContain('The library is unavailable.');
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(0);
+  libraryReadFailed = false;
+  await render(false);
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(0);
+  expect(host.textContent).not.toContain('No longer in the library');
+  expect(host.textContent).toContain('This model set is not ready to continue recordings.');
+  libraryUnavailable = true;
+  await render(true);
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(0);
+  expect(host.textContent).toContain('The library is unavailable.');
+  expect(host.textContent).not.toContain('No longer in the library');
+  libraryUnavailable = false;
+  librarySongs = [];
+  await render(true);
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(0);
+  expect(host.textContent).toContain('No longer in the library');
+  librarySongs = [recording];
+  await render(true);
+  click(buttonNamed('create')!);
+  expect(sent.at(-1)?.artist_reference).toEqual({ song_id: 'voice', start_seconds: 4, length_seconds: 10 });
+  expect(JSON.stringify(sent.at(-1))).not.toMatch(/Private name|external\.invalid/);
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('external.invalid'))).toBe(false);
 });
 
 it('prepares an editable cross-model cover from saved ABC without transcribing the recording', async () => {
@@ -2963,7 +3335,8 @@ it('offers one unknown family across runtimes and quants, and sends only declare
   click(entries[0]);
   await flush();
   expect(modelPill().textContent).toContain('Night Singer');
-  expect(host.querySelector('a[href="https://night.test/license"]')).toBeTruthy();
+  expect(host.querySelector('a[href="https://night.test"]')?.textContent).toBe('Night');
+  expect(host.querySelector('a[href="https://night.test/license"]')).toBeNull();
   const routes = engineRadios();
   expect(routes.map(radio => radio.textContent)).toEqual(['audio.cpp', 'Night Runtime']);
   expect(createHeld()).toBe(true);
@@ -3056,7 +3429,13 @@ it('reuses a favourite on another catalogue engine without forcing an old score 
   chooseEngine(engineRadios()[1].dataset.value!);
   await flush();
   const score = host.querySelector('[role="switch"][aria-label="Use the saved score (ABC)"]')!;
+  const statuses = () => [...host.querySelectorAll('[role="status"]')].map(node => node.textContent);
+  const off = 'The notes won’t be sent. Turn on the switch to use this melody.';
+  const on = 'The score will be sent with the request.';
   expect(score?.getAttribute('aria-checked')).toBe('false');
+  expect(statuses()).toContain(off);
+  expect(host.textContent).not.toContain('Add a melody to follow');
+  expect(draftRecord.current?.abc).toBe(song.generationParams?.abc);
   expect(sent).toHaveLength(0);
   click(buttonNamed('create')!);
   expect(sent.at(-1)).toMatchObject({ style: song.style, lyrics: song.lyrics, duration_seconds: 147, seed: 0,
@@ -3068,10 +3447,249 @@ it('reuses a favourite on another catalogue engine without forcing an old score 
   expect(sent.at(-1)).toMatchObject({ lyrics: '', instrumental_only: true });
   click(noVocals);
   click(score);
+  expect(score.getAttribute('aria-checked')).toBe('true');
+  expect(statuses()).toContain(on);
+  expect(statuses()).not.toContain(off);
+  expect(sent).toHaveLength(2);
   click(buttonNamed('create')!);
   expect(sent.at(-1)?.lyrics).toBe(song.lyrics);
   expect(sent.at(-1)?.abc).toBe(song.generationParams?.abc);
+  click(score);
+  expect(score.getAttribute('aria-checked')).toBe('false');
+  expect(statuses()).toContain(off);
+  expect(statuses()).not.toContain(on);
+  expect(draftRecord.current?.abc).toBe(song.generationParams?.abc);
+  expect(sent).toHaveLength(3);
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(4);
+  expect(sent.at(-1)).not.toHaveProperty('abc');
   expect(JSON.stringify(song)).toBe(before);
+});
+
+describe('Flash score edits (#766)', () => {
+  const header = 'X:1\nM:4/4\nL:1/4\nK:C\n';
+  const input = header + 'CDEF|GABc|';
+  const generated = header + 'GABc|cBAG|';
+  const edited = header + 'CEGE|DFAD|';
+
+  it.each([
+    { source: 'saved input', input_abc: input, opening: input },
+    { source: 'inactive generated score', input_abc: null, opening: generated },
+  ])('reopens the edited $source with its MIDI and sends the new melody to Flash', async ({ input_abc, opening }) => {
+    const recipe: MusicRecipe = {
+      family: 'ace_music', title: 'ACE Music V1 Flash', variant: 'BF16', lyrics: true, abc: true, adapters: false,
+      min_seconds: 30, max_seconds: 600, default_seconds: 120, fields: [],
+    };
+    const flash = { id: 'acemusic-flash-bf16', ready: true, recommended: true, missing: [], adapters: [], recipe };
+    const fixtureFetch = fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/v1/music/recipes/acemusic-cpp/profiles') return Response.json({ engine: 'acemusic-cpp', profiles: [flash] });
+      return fixtureFetch(url, init);
+    }));
+    const music_source = { kind: 'native', engine: 'acemusic-cpp', model: flash.id };
+    const song = {
+      id: 'saved', title: 'Saved take', ditModel: 'acemusic-cpp', style: 'jazz', lyrics: 'Misty morning',
+      generationParams: { music_source, recipe, duration_seconds: 120, parameters: {}, input_abc, abc: generated },
+    } as Song;
+    act(() => root.render(panel({ musicEngine: 'acemusic-cpp', onMusicEngineChange: vi.fn(), initialData: { song, timestamp: 1 } })));
+    await flush();
+
+    if (input_abc === null) {
+      click(buttonNamed('create')!);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).not.toHaveProperty('abc');
+    }
+    click(buttonNamed('scoreEdit')!);
+    await flush();
+    expect(lastEditor().abc).toBe(opening);
+    const bytes = [0, 0x90, 60, 100, 96, 0x80, 60, 0];
+    await act(async () => { await lastEditor().onApply(edited, null, smf(...bytes)); });
+    click(buttonNamed('close editor')!);
+    expect(draftRecord.current?.abc).toBe(edited);
+    expect(bytesOf(draftRecord.current?.midi)).toEqual(bytes);
+    expect([...host.querySelectorAll('[role="status"]')].map(node => node.textContent))
+      .toContain('The score will be sent with the request.');
+
+    click(buttonNamed('scoreEdit')!);
+    await flush();
+    expect(lastEditor().abc).toBe(edited);
+    expect(bytesOf(lastEditor().midi)).toEqual(bytes);
+    click(buttonNamed('close editor')!);
+    click(buttonNamed('create')!);
+    expect(sent.at(-1)).toMatchObject({ music_source, abc: edited, style: 'jazz', lyrics: 'Misty morning' });
+  });
+});
+
+it('Flash auto_duration omits manual seconds, blocks plans and codes, and restores the manual input', async () => {
+  const recipe: MusicRecipe = {
+    family: 'ace_music', title: 'ACE Music V1 Flash', variant: 'BF16', lyrics: true, abc: false, adapters: false,
+    min_seconds: 30, max_seconds: 600, default_seconds: 120, fields: [
+      { key: 'auto_duration', type: 'boolean', default: false, label: { en: 'Automatic duration' } },
+      { key: 'plan', type: 'multiline', default: '', label: { en: 'Flash plan' } },
+      { key: 'music_tokens', type: 'multiline', default: '', label: { en: 'Flash codes' } },
+    ],
+  };
+  const flash = { id: 'acemusic-flash-bf16', ready: true, recommended: true, missing: [], adapters: [], recipe };
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url === '/v1/music/recipes/acemusic-cpp/profiles') return Response.json({ engine: 'acemusic-cpp', profiles: [flash] });
+    return Response.json({});
+  }));
+  const song = { id: 'saved', title: 'Saved take', ditModel: 'acemusic-cpp', style: 'jazz', lyrics: 'Misty morning',
+    generationParams: { music_source: { kind: 'native', engine: 'acemusic-cpp', model: flash.id },
+      recipe, duration_seconds: 120, parameters: { auto_duration: true } } } as Song;
+  act(() => root.render(panel({ musicEngine: 'acemusic-cpp', onMusicEngineChange: vi.fn(), initialData: { song, timestamp: 1 } })));
+  await flush();
+  const toggle = host.querySelector('[role="switch"][aria-label="Automatic duration"]')!;
+  const seconds = () => field('[data-create-field="parameters"] input[placeholder="120"]');
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  expect(seconds()).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent[0]?.parameters).toMatchObject({ auto_duration: true });
+  expect(sent[0]).not.toHaveProperty('duration_seconds');
+
+  click(toggle);
+  type(seconds()!, '1');
+  expect(seconds()?.getAttribute('aria-invalid')).toBe('true');
+  click(toggle);
+  for (const [label, value] of [['Flash plan', 'verse'], ['Flash codes', '1,2']]) {
+    const input = field(`textarea[aria-label="${label}"]`)!;
+    type(input, value);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    type(input, '');
+  }
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).not.toHaveProperty('duration_seconds');
+  click(toggle);
+  expect(seconds()?.value).toBe('1');
+  type(seconds()!, '153');
+  click(toggle);
+  click(toggle);
+  expect(seconds()?.value).toBe('153');
+  click(buttonNamed('create')!);
+  expect(sent[2]).toMatchObject({ duration_seconds: 153, parameters: { auto_duration: false } });
+});
+
+it('Flash defaults to Auto after style and lyrics and restores manual duration with settings folded', async () => {
+  localStorage.setItem('studio.createFolded', JSON.stringify(['native-settings']));
+  const recipe: MusicRecipe = {
+    family: 'ace_music', title: 'ACE Music V1 Flash', variant: 'BF16', lyrics: true, abc: false, adapters: false,
+    min_seconds: 30, max_seconds: 600, default_seconds: 120, fields: [
+      { key: 'auto_duration', type: 'boolean', default: false, label: { en: 'Automatic duration' } },
+      { key: 'duration_mode', type: 'select', default: 'target', options: ['target', 'limit'],
+        when: { auto_duration: false }, label: { en: 'Duration mode' } },
+    ],
+  };
+  const flash = { id: 'acemusic-flash-bf16', ready: true, recommended: true, missing: [], adapters: [], recipe };
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url === '/v1/music/recipes/acemusic-cpp/profiles') return Response.json({ engine: 'acemusic-cpp', profiles: [flash] });
+    return Response.json({});
+  }));
+  const song = { id: 'saved', title: 'Saved take', ditModel: 'acemusic-cpp', style: 'jazz', lyrics: 'Misty morning',
+    generationParams: { music_source: { kind: 'native', engine: 'acemusic-cpp', model: flash.id },
+      recipe, parameters: {} } } as Song;
+  act(() => root.render(panel({ musicEngine: 'acemusic-cpp', onMusicEngineChange: vi.fn(), initialData: { song, timestamp: 1 } })));
+  await flush();
+  expect(host.querySelector('[data-create-field="parameters"]')).toBeNull();
+  expect(host.querySelectorAll('[role="group"][aria-label="Duration"]')).toHaveLength(1);
+  const group = host.querySelector('[role="group"][aria-label="Duration"]')!;
+  expect(group.closest('footer, [data-create-field="parameters"]')).toBeNull();
+  const style = host.querySelector('[data-create-field="style"]')!;
+  const lyrics = host.querySelector('[data-create-field="lyrics"]')!;
+  expect(style.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(lyrics.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>('button[type="button"]'));
+  expect(buttons.map(button => button.textContent?.trim())).toEqual(['Auto', 'About', 'At most']);
+  const [auto, about, limit] = buttons;
+  const expectSelected = (selected: Element) => {
+    for (const button of buttons) expect(button.getAttribute('aria-pressed')).toBe(String(button === selected));
+  };
+  const seconds = () => group.querySelector<HTMLInputElement>('input[type="number"][placeholder="120"]');
+  const slider = () => group.querySelector<HTMLInputElement>('input[type="range"]');
+  expectSelected(auto);
+  expect(seconds()).toBeNull();
+  expect(slider()).toBeNull();
+  expect(host.querySelector('[role="switch"][aria-label="Automatic duration"]')).toBeNull();
+  expect(listField('Duration mode')).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent[0]?.parameters).toMatchObject({ auto_duration: true });
+  expect(sent[0]?.parameters).not.toHaveProperty('duration_mode');
+  expect(sent[0]).not.toHaveProperty('duration_seconds');
+  click(about);
+  expectSelected(about);
+  expect(listField('Duration mode')).toBeNull();
+  expect(host.querySelectorAll('input[type="number"][placeholder="120"]')).toHaveLength(1);
+  expect(seconds()?.getAttribute('min')).toBe('30');
+  expect(seconds()?.getAttribute('max')).toBe('600');
+  expect(slider()?.value).toBe('120');
+  expect(slider()?.min).toBe('30');
+  expect(slider()?.max).toBe('600');
+  expect(slider()?.step).toBe('1');
+  type(seconds()!, '1');
+  expect(seconds()?.value).toBe('1');
+  expect(seconds()?.getAttribute('aria-invalid')).toBe('true');
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(1);
+  expect(document.activeElement).toBe(seconds());
+  expect(host.querySelector('[data-create-field="parameters"]')).toBeNull();
+  type(seconds()!, '180');
+  expect(slider()?.value).toBe('180');
+  expect(group.textContent).toContain('3:00');
+  click(buttonNamed('create')!);
+  expect(sent[1]).toMatchObject({ duration_seconds: 180, parameters: { auto_duration: false, duration_mode: 'target' } });
+  click(limit);
+  expectSelected(limit);
+  expect(slider()?.value).toBe('180');
+  type(slider()!, '153');
+  expect(seconds()?.value).toBe('153');
+  expect(slider()?.getAttribute('aria-valuetext')).toBe('Seconds: 153');
+  expect(group.textContent).toContain('2:33');
+  click(buttonNamed('create')!);
+  expect(sent[2]).toMatchObject({ duration_seconds: 153, parameters: { auto_duration: false, duration_mode: 'limit' } });
+  click(auto);
+  expectSelected(auto);
+  expect(slider()).toBeNull();
+  const preferences = JSON.parse(localStorage.getItem('studio.nativeMusicProfiles')!);
+  expect(preferences.settings[JSON.stringify(['acemusic-cpp', flash.id])]).toMatchObject({
+    duration_seconds: '153',
+    parameters: { auto_duration: true, duration_mode: 'limit' },
+  });
+  expect(listField('Duration mode')).toBeNull();
+  expect(seconds()).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent[3]?.parameters).toMatchObject({ auto_duration: true });
+  expect(sent[3]?.parameters).not.toHaveProperty('duration_mode');
+  expect(sent[3]).not.toHaveProperty('duration_seconds');
+  click(limit);
+  expectSelected(limit);
+  expect(seconds()?.value).toBe('153');
+  expect(slider()?.value).toBe('153');
+  click(buttonNamed('create')!);
+  expect(sent[4]).toMatchObject({ duration_seconds: 153, parameters: { auto_duration: false, duration_mode: 'limit' } });
+
+  const legacySong = { ...song, id: 'legacy', generationParams: { ...song.generationParams, duration_seconds: 153 } };
+  act(() => root.render(panel({ musicEngine: 'acemusic-cpp', onMusicEngineChange: vi.fn(),
+    initialData: { song: legacySong, timestamp: 2 } })));
+  await flush();
+  expectSelected(about);
+  expect(seconds()?.value).toBe('153');
+  expect(slider()?.value).toBe('153');
+  click(buttonNamed('create')!);
+  expect(sent[5]).toMatchObject({ duration_seconds: 153, parameters: { auto_duration: false, duration_mode: 'target' } });
+
+  act(() => { window.dispatchEvent(new CustomEvent('yue:unfold-card', { detail: 'native-settings' })); });
+  expect(host.querySelectorAll('[role="group"][aria-label="Duration"]')).toHaveLength(1);
+  const settings = host.querySelector('[data-create-field="parameters"]')!;
+  const expanded = settings.querySelector('[role="group"][aria-label="Duration"]')!;
+  const seed = settings.querySelector('input[type="number"][min="-1"][max="4294967295"]')!;
+  expect(expanded.compareDocumentPosition(seed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(expanded.querySelector('[aria-pressed="true"]')?.textContent).toBe('About');
+  expect(expanded.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('153');
+  expect(expanded.querySelector<HTMLInputElement>('input[type="range"]')?.value).toBe('153');
+  expect(listField('Duration mode')).toBeNull();
+  expect(settings.querySelector('[role="switch"][aria-label="Automatic duration"]')).toBeNull();
 });
 
 const flashTargets = [
@@ -3386,7 +4004,8 @@ it('uses a saved Vevo2 weights folder without offering a conversion download', a
   act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp: 1 } })));
   await flush();
   expect(createHeld()).toBe(true);
-  expect(host.querySelector(`a[href="${license}"]`)?.textContent).toBe('Original model terms');
+  expect(host.querySelector(`a[href="${license}"]`)).toBeNull();
+  expect(host.textContent).not.toContain('Original model terms');
   click(buttonNamed('Choose folder')!);
   await flush();
   expect(directory).toBe(local);
@@ -3626,6 +4245,162 @@ describe('an instrumental (#217)', () => {
 });
 
 describe('selecting a second cover source', () => {
+  describe('waiting for a style description', () => {
+    const requests: {
+      signal: AbortSignal;
+      body: RequestInit['body'];
+      reply: (response: Response) => void;
+      fail: (reason: Error) => void;
+    }[] = [];
+    const describeButton = () => buttonNamed('describeByEar')!;
+    const style = () => field('textarea[aria-label="styleCardTitle"]')!;
+    const problem = () => host.querySelector('[role="alert"]');
+    const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+
+    beforeEach(async () => {
+      requests.length = 0;
+      vi.mocked(fetch).mockImplementation(async (url, options) => {
+        const path = String(url).split('?')[0];
+        if (path.endsWith('/v1/score/check')) return Response.json({ problem: null });
+        if (!path.endsWith('/describe-style')) return Response.json({});
+        return new Promise<Response>((reply, fail) => {
+          requests.push({ signal: options!.signal!, body: options!.body, reply, fail });
+        });
+      });
+      const song = { id: 'cover', title: 'Cover', lyrics: '' } as Song;
+      act(() => root.render(panel({ request: { id: 1, kind: 'transcribe', song, melodyOnly: true } })));
+      await flush();
+      type(style(), 'my style');
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('releases Fast after five minutes even if fetch ignores abort and answers during the retry', async () => {
+      click(describeButton());
+      advance(299_999);
+      expect(describeButton().disabled).toBe(true);
+      expect(requests[0].signal.aborted).toBe(false);
+      advance(1);
+      expect(requests[0].signal.aborted).toBe(true);
+      expect(describeButton().disabled).toBe(false);
+      expect(buttonNamed('Stop waiting')).toBeUndefined();
+      expect(problem()?.textContent).toContain('within 5 minutes');
+      expect(style().value).toBe('my style');
+
+      click(describeButton());
+      await act(async () => requests[0].reply(Response.json({ style: 'late' })));
+      expect(problem()).toBeNull();
+      expect(style().value).toBe('my style');
+      expect(describeButton().disabled).toBe(true);
+      await act(async () => requests[1].reply(Response.json({ style: 'heard style' })));
+      expect(style().value).toBe('heard style');
+      expect(describeButton().disabled).toBe(false);
+      advance(300_000);
+      expect(problem()).toBeNull();
+    });
+
+    it('shares the eight-minute Detailed deadline between uploading a recording and reading JSON', async () => {
+      vi.stubGlobal('URL', class extends URL {
+        static createObjectURL() { return 'blob:recording'; }
+        static revokeObjectURL() {}
+      });
+      const input = field('input[type="file"][accept*="audio/x-midi"]')!;
+      Object.defineProperty(input, 'files', { value: [new File(['RIFF'], 'track.wav', { type: 'audio/wav' })] });
+      await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+      await act(async () => { field('input[aria-label="describeByEarDetailed"]')!.click(); });
+      click(describeButton());
+      expect(requests[0].body).toBeInstanceOf(FormData);
+      advance(300_000);
+      let finish!: (body: unknown) => void;
+      const response = new Response();
+      vi.spyOn(response, 'json').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+      await act(async () => requests[0].reply(response));
+      expect(response.json).toHaveBeenCalledOnce();
+      advance(179_999);
+      expect(describeButton().disabled).toBe(true);
+      advance(1);
+      expect(requests[0].signal.aborted).toBe(true);
+      expect(problem()?.textContent).toContain('within 8 minutes');
+      expect(describeButton().disabled).toBe(false);
+      click(describeButton());
+      await act(async () => finish({ style: 'late JSON' }));
+      expect(style().value).toBe('my style');
+      expect(describeButton().disabled).toBe(true);
+      expect(problem()).toBeNull();
+      await act(async () => requests[1].reply(Response.json({ style: 'detailed' })));
+      expect(style().value).toBe('detailed');
+    });
+
+    it('stops waiting quietly, ignores a late failure and cancels the retry on unmount', async () => {
+      const timeouts = vi.spyOn(window, 'setTimeout');
+      const intervals = vi.spyOn(window, 'setInterval');
+      const clearTimeout = vi.spyOn(window, 'clearTimeout');
+      const clearInterval = vi.spyOn(window, 'clearInterval');
+      const start = () => {
+        timeouts.mockClear();
+        intervals.mockClear();
+        click(describeButton());
+        const deadline = timeouts.mock.calls.findIndex(([, delay]) => delay === 300_000);
+        const counter = intervals.mock.calls.findIndex(([, delay]) => delay === 1000);
+        expect(deadline).toBeGreaterThanOrEqual(0);
+        expect(counter).toBeGreaterThanOrEqual(0);
+        return { deadline: timeouts.mock.results[deadline].value, counter: intervals.mock.results[counter].value };
+      };
+      try {
+        expect(buttonNamed('Stop waiting')).toBeUndefined();
+        const first = start();
+        advance(60_000);
+        click(buttonNamed('Stop waiting')!);
+        expect(requests[0].signal.aborted).toBe(true);
+        expect(clearTimeout).toHaveBeenCalledWith(first.deadline);
+        expect(clearInterval).toHaveBeenCalledWith(first.counter);
+        expect(buttonNamed('Stop waiting')).toBeUndefined();
+        expect(describeButton().disabled).toBe(false);
+        expect(problem()).toBeNull();
+        const retry = start();
+        await act(async () => requests[0].fail(new Error('late failure')));
+        advance(240_000);
+        expect(requests[1].signal.aborted).toBe(false);
+        expect(describeButton().disabled).toBe(true);
+        expect(style().value).toBe('my style');
+        expect(problem()).toBeNull();
+        expect(clearTimeout).not.toHaveBeenCalledWith(retry.deadline);
+        expect(clearInterval).not.toHaveBeenCalledWith(retry.counter);
+        act(() => root.render(null));
+        expect(requests[1].signal.aborted).toBe(true);
+        expect(clearTimeout).toHaveBeenCalledWith(retry.deadline);
+        expect(clearInterval).toHaveBeenCalledWith(retry.counter);
+      } finally {
+        timeouts.mockRestore();
+        intervals.mockRestore();
+        clearTimeout.mockRestore();
+        clearInterval.mockRestore();
+      }
+    });
+
+    it('keeps the draft for empty or invalid results, preserves HTTP reasons and accepts a retry', async () => {
+      for (const response of [Response.json({ style: '' }), Response.json({ style: '  \n ' }),
+        Response.json({}), Response.json({ style: 42 }), new Response('not JSON')]) {
+        click(describeButton());
+        await act(async () => requests.at(-1)!.reply(response));
+        expect(problem()?.textContent).toContain('no usable style description');
+        expect(style().value).toBe('my style');
+        expect(describeButton().disabled).toBe(false);
+      }
+      click(describeButton());
+      await act(async () => requests.at(-1)!.reply(Response.json({ error: 'decoder failed' }, { status: 500 })));
+      expect(problem()?.textContent).toContain('Could not describe the style by ear');
+      click(buttonNamed('Details')!);
+      expect(problem()?.textContent).toContain('decoder failed');
+      expect(style().value).toBe('my style');
+      click(describeButton());
+      await act(async () => requests.at(-1)!.reply(Response.json({ style: 'folk' })));
+      expect(problem()).toBeNull();
+      expect(style().value).toBe('folk');
+      expect(buttonNamed('Stop waiting')).toBeUndefined();
+    });
+  });
+
   it('keeps the edited style while a newer description is pending', async () => {
     const song = { id: 'cover', title: 'Cover', lyrics: '' } as Song;
     act(() => root.render(panel({ request: { id: 1, kind: 'transcribe', song, melodyOnly: true } })));
@@ -4160,15 +4935,26 @@ describe('tool result navigation', () => {
     expect(play).toHaveBeenCalledOnce();
   });
 
-  it.each(['all', 'one'])('handles rejected queued restarts in repeat %s mode', async repeat => {
+  it.each(['all', 'one'].flatMap(repeat => [
+    { repeat, outcome: 'rejected retry', status: 200 },
+    { repeat, outcome: 'successful retry', status: 200 },
+    { repeat, outcome: 'missing original', status: 404 },
+  ]))('handles rejected queued restarts in repeat $repeat mode: $outcome', async ({ repeat, outcome, status }) => {
     localStorage.setItem('player.repeat', repeat);
     const track = song('restart-track');
     const audio = new Audio();
+    const load = vi.spyOn(audio, 'load').mockImplementation(() => undefined);
     const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
     vi.stubGlobal('Audio', class { constructor() { return audio; } });
-    await openStudio(url => url === '/v1/library/songs' ? Response.json([track]) : undefined);
+    await openStudio((url, options) => {
+      if (options?.method === 'HEAD') return new Response(null, { status });
+      if (url === '/v1/library/songs') return Response.json([track]);
+    });
     act(() => { bridgeCommands.get('player_play')!({ song_ids: [track.id] }); });
     expect(play).toHaveBeenCalledOnce();
+    const source = audio.src;
+    expect(new URL(source).pathname).toBe(`/v1/library/media/${track.id}`);
+    const heads = () => vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'HEAD');
 
     const reportError = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -4178,13 +4964,25 @@ describe('tool result navigation', () => {
       expect(play).toHaveBeenCalledTimes(2);
       expect(bridgeCommands.get('player_state')!({})).toMatchObject({ playing: true });
       expect(reportError).not.toHaveBeenCalled();
+      expect(heads()).toHaveLength(0);
 
       const failure = new DOMException('Unsupported audio', 'NotSupportedError');
+      const retryFailure = new DOMException('Unsupported after reload', 'NotSupportedError');
       play.mockRejectedValueOnce(failure);
+      if (outcome === 'rejected retry') play.mockRejectedValueOnce(retryFailure);
       act(() => audio.dispatchEvent(new Event('ended')));
       await flush();
+      expect(heads()).toEqual([[source, expect.objectContaining({ method: 'HEAD', cache: 'no-store' })]]);
+      expect(load).toHaveBeenCalledTimes(status === 404 ? 1 : 2);
+      expect(play).toHaveBeenCalledTimes(status === 404 ? 3 : 4);
+      if (outcome === 'successful retry') {
+        expect(bridgeCommands.get('player_state')!({})).toMatchObject({ playing: true });
+        expect(reportError).not.toHaveBeenCalled();
+        return;
+      }
       expect(bridgeCommands.get('player_state')!({})).toMatchObject({ playing: false });
-      expect(reportError).toHaveBeenCalledWith('Playback failed:', failure);
+      expect(reportError).toHaveBeenCalledOnce();
+      expect(reportError).toHaveBeenCalledWith('Playback failed:', status === 404 ? failure : retryFailure);
     } finally {
       reportError.mockRestore();
     }
@@ -4573,7 +5371,7 @@ it.each([
   expect(host.textContent).not.toContain(file);
   expect(buttonNamed(`Download ${model.name} — ${(model.missing_bytes / 2 ** 30).toFixed(1)} GB`)).toBeDefined();
   expect(host.querySelector(`a[href="${model.package_url}"]`)).toBeNull();
-  expect(host.querySelector(`a[href="${model.license_url}"]`)).not.toBeNull();
+  expect(host.querySelector(`a[href="${model.license_url}"]`)).toBeNull();
   expect(createHeld()).toBe(true);
   expect(sent).toHaveLength(0);
 });
@@ -4644,7 +5442,7 @@ it('shows the MuLaCover weights and resampler steps independently', async () => 
   await flush();
   expect(buttonNamed('Download MuLaCover — 7.7 GB')).toBeDefined();
   expect(host.querySelector(`a[href="${package_url}"]`)).toBeNull();
-  expect(host.querySelectorAll(`a[href="${license_url}"]`)).toHaveLength(1);
+  expect(host.querySelector(`a[href="${license_url}"]`)).toBeNull();
   expect(buttonNamed('Install resampler')).toBeDefined();
   expect(createHeld()).toBe(true);
 
@@ -4812,6 +5610,159 @@ describe('Create file import problems', () => {
     await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
   };
 
+  const styleLabel = 'Style only from file…';
+  const uploadStyle = async (name: string, contents: string | Promise<string>) => {
+    const input = host.querySelector<HTMLInputElement>(`input[type="file"][aria-label="${styleLabel}"]`)!;
+    const file = new File([], name);
+    Object.defineProperty(file, 'text', { value: async () => contents });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+  };
+
+  it.each(['json', 'yaml'])('imports only the %s style over a song with a score and singer', async extension => {
+    librarySongs = [{
+      id: 'clip-source', title: 'First take', audioUrl: '/test.wav', durationSeconds: 12,
+      ditModel: 'yue2-cpp', nativeReplayAvailable: true,
+    } as Song];
+    act(() => root.render(panel({})));
+    await flush();
+    const song = { title: 'My song', lyrics: 'My words', abc: 'X:1\nK:C\nCDEF|', style: 'folk', steps: 32, cot: 'full' };
+    await upload('prompt', JSON.stringify({ ...song, lm_seed: 17, seed: 42 }));
+    const section = [...host.querySelectorAll('details')].find(el => el.textContent?.includes('Continue a YuE2 excerpt'))!;
+    click(section.querySelector('summary')!);
+    type(section.querySelector('input[maxlength="100"]')!, 'Singer');
+    pickSong('YuE2 song with replay data', 'First take');
+    click([...section.querySelectorAll('button')].find(button => button.textContent === 'save')!);
+    const before = bridgeCommands.get('create_get')!({}) as { mode: string; fields: object; request: object };
+    expect(before.fields).toMatchObject({ ...song, steps: '32' });
+    expect(before.request).toMatchObject({ lm_seed: 17, seed: 42, artist_reference: { song_id: 'clip-source' } });
+    expect(buttonNamed(styleLabel)).toBeUndefined();
+    click(host.querySelector('button[title="examplePrompt"]')!);
+    const input = field(`input[aria-label="${styleLabel}"]`)!;
+    const opened = vi.fn();
+    input.addEventListener('click', opened);
+    click(buttonNamed(styleLabel)!);
+    expect(opened).toHaveBeenCalledOnce();
+    const preset = {
+      style: ' Country cover, ', lyrics: 'Other words', title: 'Other title', abc: 'X:1\nK:D\nD',
+      steps: 12, cot: 'off', lm_seed: 23, seed: 99, adapters: [{ id: 'other' }], artist_reference: { song_id: 'other' },
+    };
+    await uploadStyle(`preset.${extension}`, extension === 'json' ? JSON.stringify(preset)
+      : Object.entries(preset).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n'));
+    expect(bridgeCommands.get('create_get')!({})).toMatchObject({
+      mode: before.mode, fields: { ...before.fields, style: 'Country cover' },
+      request: { ...before.request, style: 'Country cover' }, file_problem: null,
+    });
+    await upload('prompt', JSON.stringify(preset));
+    expect(bridgeCommands.get('create_get')!({})).toMatchObject({
+      fields: { title: preset.title, lyrics: preset.lyrics, abc: preset.abc, steps: '12' },
+    });
+  });
+
+  it('rejects invalid styles and clears only its own file error on success', async () => {
+    act(() => root.render(panel({})));
+    await flush();
+    const style = field('textarea[aria-label="styleCardTitle"]')!;
+    type(style, 'folk');
+    for (const contents of ['{', '{}', '{"style":42}', '{"style":" , "}']) {
+      await uploadStyle('preset.json', contents);
+      expect(host.textContent).toContain('promptFileInvalid');
+      expect(style.value).toBe('folk');
+      await uploadStyle('preset.json', '{"style":"folk"}');
+      expect(host.textContent).not.toContain('promptFileInvalid');
+    }
+    await upload('score', 'not an ABC score');
+    await uploadStyle('preset.json', '{"style":"country"}');
+    expect(style.value).toBe('country');
+    expect(host.textContent).toContain('scoreFileInvalid');
+  });
+
+  it('discards a pending style when a local MIDI cover is confirmed in cover mode', async () => {
+    act(() => root.render(panel({})));
+    await flush();
+    click(buttonNamed('coverMode')!);
+    await flush();
+    type(field('textarea[aria-label="styleCardTitle"]')!, 'folk');
+    await uploadStyle('broken.json', '{}');
+    expect(host.textContent).toContain('promptFileInvalid');
+    let finish!: (text: string) => void;
+    await uploadStyle('slow.yaml', new Promise<string>(resolve => { finish = resolve; }));
+    const input = host.querySelector<HTMLInputElement>('input[type="file"][accept$=",audio/midi,audio/x-midi"]')!;
+    const file = new File(['midi'], 'replacement.mid');
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => new ArrayBuffer(4) });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+    click(buttonNamed(file.name)!);
+    await act(async () => { finish('style: late'); });
+    expect(bridgeCommands.get('create_get')!({})).toMatchObject({
+      mode: 'cover', fields: { abc: 'X:1\nK:D\nDEFG|', style: 'folk' }, file_problem: null,
+    });
+  });
+
+  it('clears an invalid style file warning when re-singing another song', async () => {
+    act(() => root.render(panel({})));
+    await flush();
+    await uploadStyle('broken.json', '{}');
+    expect(host.textContent).toContain('promptFileInvalid');
+    const song = { id: 'other', title: 'Another song', style: 'folk', lyrics: 'Other words', ditModel: 'yue2-cpp' } as Song;
+    act(() => root.render(panel({ request: { id: 1, kind: 'resing', song } })));
+    await flush();
+    expect(host.textContent).not.toContain('promptFileInvalid');
+    expect(bridgeCommands.get('create_get')!({})).toMatchObject({ fields: { title: song.title }, file_problem: null });
+  });
+
+  it.each(['edit', 'prompt', 'engine', 'resing', 'score', 'abc', 'midi'])('ignores late style reads after a newer %s', async change => {
+    act(() => root.render(panel({})));
+    await flush();
+    type(field('textarea[aria-label="styleCardTitle"]')!, 'folk');
+    const replacesScore = change === 'score' || change === 'abc' || change === 'midi';
+    if (replacesScore) {
+      await uploadStyle('broken.json', '{}');
+      expect(host.textContent).toContain('promptFileInvalid');
+    }
+    let finish!: (text: string) => void;
+    await uploadStyle('slow.yaml', new Promise<string>(resolve => { finish = resolve; }));
+    if (replacesScore) {
+      const abc = 'X:1\nK:D\nDEFG|';
+      if (change === 'score') {
+        act(() => root.render(panel({ request: { id: 1, kind: 'score', abc, lyrics: 'one line' } })));
+        await flush();
+      } else if (change === 'abc') {
+        await upload('score', abc);
+      } else {
+        const input = host.querySelector<HTMLInputElement>('input[type="file"][accept^=".mid"]:not([accept=".mid,.midi"])')!;
+        Object.defineProperty(input, 'files', { value: [new File(['midi'], 'replacement.mid')], configurable: true });
+        await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+        click(buttonNamed('Apply fixture MIDI')!);
+      }
+      expect(host.textContent).not.toContain('promptFileInvalid');
+      expect(bridgeCommands.get('create_get')!({})).toMatchObject({
+        mode: 'studio', fields: { abc, style: 'folk' }, file_problem: null,
+      });
+    }
+    if (change === 'edit') type(field('textarea[aria-label="styleCardTitle"]')!, 'new');
+    if (change === 'prompt') await upload('prompt', '{"style":"new"}');
+    if (change === 'resing') {
+      const song = { id: 'other', title: 'Another song', style: 'folk', lyrics: 'Other words', ditModel: 'yue2-cpp' } as Song;
+      act(() => root.render(panel({ request: { id: 1, kind: 'resing', song } })));
+      await flush();
+      expect(bridgeCommands.get('create_get')!({})).toMatchObject({
+        mode: 'studio', fields: { title: song.title, lyrics: song.lyrics, style: song.style },
+      });
+    }
+    if (change === 'engine') {
+      act(() => root.render(panel({ musicEngine: 'openrouter' })));
+      await flush();
+      expect(field(`input[aria-label="${styleLabel}"]`)).toBeNull();
+      act(() => root.render(panel({})));
+      await flush();
+    }
+    const style = field('textarea[aria-label="styleCardTitle"]')!;
+    const before = style.value;
+    await act(async () => { finish('style: late'); });
+    expect(style.value).toBe(before);
+  });
+
   it('unfolds the score card to show an invalid score', async () => {
     localStorage.setItem('studio.createFolded', JSON.stringify(['score']));
     act(() => root.render(panel({})));
@@ -4895,6 +5846,357 @@ it('reuses a packed audio.cpp ACE-Step take without activating native ACE contro
   expect(createHeld()).toBe(true);
 });
 
+it('edits and replays independent audio.cpp YuE2 sampling and lyric guidance, then clears them on another take', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'audio.cpp', engine_installed: true,
+    models: [{ id: 'yue2', ready: true, missing: [] }, { id: 'ace_step', ready: true, missing: [] }],
+  })));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const load = async (timestamp: number, settings: Record<string, unknown>) => {
+    const song = {
+      title: 'Take ' + timestamp, ditModel: 'audio.cpp', style: 'piano', lyrics: '[Verse] Morning',
+      generationParams: { music_source, cot: 'full', duration_seconds: 4, cfg_scale: 1.5, ...settings },
+    } as Song;
+    act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp } })));
+    await flush();
+  };
+  const lyricCfg = () => field('[data-create-field="parameters"] input[min="0"][max="20"]');
+  const sampling = (group: string, key: string) => [...host.querySelectorAll(`fieldset[aria-label="${group}"] label`)]
+    .find(label => label.textContent === key)!.querySelector('input')!;
+  const abc_sampling = { temperature: 0, top_p: 1, top_k: 1, repetition_penalty: 1.05, penalty_window: 1, min_tokens: 0, max_tokens: 4000 };
+  const semantic_sampling = { temperature: 0.8, top_p: 0.9, top_k: 7, min_tokens: 80, max_tokens: 100 };
+  await load(1, { abc_sampling, semantic_sampling, parameters: { lyrics_guidance_scale: 0 } });
+  expect(lyricCfg()?.value).toBe('0');
+  expect(sampling('Score variety', 'samplingTemperature').value).toBe('0');
+  expect(sampling('Score variety', 'samplingMaxTokens').value).toBe('4000');
+  expect(sampling('Performance', 'samplingTemperature').value).toBe('0.8');
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ music_source, cfg_scale: 1.5, duration_seconds: 4, parameters: { lyrics_guidance_scale: 0 } });
+  expect(sent[0].abc_sampling).toEqual(abc_sampling);
+  expect(sent[0].semantic_sampling).toEqual(semantic_sampling);
+
+  const performanceMax = sampling('Performance', 'samplingMaxTokens');
+  const performanceMin = sampling('Performance', 'samplingMinTokens');
+  type(performanceMax, '101');
+  expect(performanceMax.getAttribute('aria-invalid')).toBe('true');
+  expect(createHeld()).toBe(true);
+  type(performanceMax, '');
+  expect(performanceMax.placeholder).toBe('100');
+  type(performanceMin, '101');
+  expect(performanceMin.getAttribute('aria-invalid')).toBe('true');
+  expect(createHeld()).toBe(true);
+  type(performanceMin, '80');
+  type(performanceMax, '100');
+  expect(createHeld()).toBe(false);
+
+  type(lyricCfg()!, '21');
+  expect(createHeld()).toBe(true);
+  type(lyricCfg()!, '');
+  const max = sampling('Score variety', 'samplingMaxTokens');
+  for (const invalid of ['-1', '1.5', '4294967296', 'abc']) {
+    type(max, invalid);
+    expect(max.getAttribute('aria-invalid')).toBe('true');
+    expect(createHeld()).toBe(true);
+  }
+  type(max, '5000');
+  type(sampling('Score variety', 'samplingMinTokens'), '5001');
+  expect(createHeld()).toBe(true);
+  type(sampling('Score variety', 'samplingMinTokens'), '5000');
+  chooseOption('Score variety', 'Calm');
+  expect(createHeld()).toBe(false);
+  click(buttonNamed('create')!);
+  expect(sent[1].abc_sampling).toMatchObject({ min_tokens: 5000, max_tokens: 5000 });
+  expect(sent[1].abc_sampling?.temperature).toBeGreaterThan(0);
+  expect(sent[1].semantic_sampling).toEqual(semantic_sampling);
+  expect(sent[1]).not.toHaveProperty('parameters');
+
+  await load(2, {});
+  expect(lyricCfg()?.value).toBe('');
+  expect(listField('Score variety')?.value).toBe('Model default');
+  expect(listField('Performance')?.value).toBe('Model default');
+  click(buttonNamed('create')!);
+  expect(sent[2]).not.toHaveProperty('abc_sampling');
+  expect(sent[2]).not.toHaveProperty('semantic_sampling');
+  expect(sent[2]).not.toHaveProperty('parameters');
+  type(lyricCfg()!, '0');
+  type(sampling('Score variety', 'samplingTemperature'), '5');
+  type(sampling('Performance', 'samplingTemperature'), '0');
+  click(buttonNamed('create')!);
+  expect(sent[3].parameters).toEqual({ lyrics_guidance_scale: 0 });
+  expect(sent[3].abc_sampling).toEqual({ temperature: 5 });
+  expect(sent[3].semantic_sampling).toEqual({ temperature: 0 });
+
+  await load(3, { music_source: { kind: 'audio_cpp', model: 'ace_step' }, abc_sampling, parameters: { lyrics_guidance_scale: 3 } });
+  expect(lyricCfg()).toBeNull();
+  expect(listField('Score variety')).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent[4].music_source).toEqual({ kind: 'audio_cpp', model: 'ace_step' });
+  expect(sent[4]).not.toHaveProperty('abc_sampling');
+  expect(sent[4]).not.toHaveProperty('semantic_sampling');
+  expect(sent[4]).not.toHaveProperty('parameters');
+
+  await load(4, { duration_seconds: undefined, abc_sampling, semantic_sampling: { min_tokens: 751 } });
+  expect(sampling('Performance', 'samplingMaxTokens').placeholder).toBe('750');
+  expect(createHeld()).toBe(true);
+  type(sampling('Performance', 'samplingMinTokens'), '750');
+  expect(createHeld()).toBe(false);
+  click(buttonNamed('create')!);
+  expect(sent[5].semantic_sampling).toEqual({ min_tokens: 750 });
+  expect(sent[5].abc_sampling).toEqual(abc_sampling);
+  expect(sent[5]).not.toHaveProperty('duration_seconds');
+});
+
+it.each([{ cot: 'off' }, { semantic_tokens: '1,2,3' }])('continues audio.cpp YuE2 performance sampling for %o', async bypass => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'audio.cpp', engine_installed: true, models: [{ id: 'yue2', ready: true, missing: [] }],
+  })));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const song = {
+    title: 'Take', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source, abc_sampling: { top_k: 12 }, semantic_sampling: { top_k: 4 },
+      parameters: { lyrics_guidance_scale: 2 }, ...bypass },
+  } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp: 1 } })));
+  await flush();
+  if ('semantic_tokens' in bypass) expect(listField('Score variety')).not.toBeNull();
+  else expect(listField('Score variety')).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ music_source, ...bypass });
+  if ('semantic_tokens' in bypass) expect(sent[0].abc_sampling).toEqual({ top_k: 12 });
+  else expect(sent[0]).not.toHaveProperty('abc_sampling');
+  expect(listField('Performance')).not.toBeNull();
+  expect(sent[0].semantic_sampling).toEqual({ top_k: 4 });
+  expect(sent[0].parameters).toEqual({ lyrics_guidance_scale: 2 });
+});
+
+it('keeps manual audio.cpp codes and mode across a failed catalogue refresh and restores prefix planning', async () => {
+  let unavailable = false;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url !== '/v1/music/audio-cpp/models') return Response.json({});
+    if (unavailable) return new Response(null, { status: 503 });
+    return Response.json({ engine: 'audio.cpp', engine_installed: true, models: [{ id: 'yue2', ready: true, missing: [] }] });
+  }));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const abc_sampling = { top_k: 12 };
+  const song = { title: 'Take', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source, cot: 'full', abc_sampling } } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp: 1 } })));
+  await flush();
+  const codes = () => field('textarea[aria-label="semanticTokens"]');
+  type(codes()!, '1,2');
+  expect(listField('Score variety')).not.toBeNull();
+  click(buttonNamed('Render full sequence')!);
+  unavailable = true;
+  act(() => { window.dispatchEvent(new Event('focus')); });
+  await flush();
+  expect(codes()).toBeNull();
+  unavailable = false;
+  act(() => { window.dispatchEvent(new Event('focus')); });
+  await flush();
+  expect(codes()?.value).toBe('1,2');
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ semantic_tokens: '1,2', cot: 'off', parameters: { semantic_mode: 'complete' } });
+  expect(sent[0]).not.toHaveProperty('abc_sampling');
+  click(buttonNamed('Continue fragment')!);
+  click(buttonNamed('create')!);
+  expect(sent[1]).toMatchObject({ semantic_tokens: '1,2', cot: 'full', abc_sampling });
+});
+
+it('keeps the audio.cpp mode and codes edited during transcription through completion and undo', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/v1/music/audio-cpp/models'
+    ? Response.json({ engine: 'audio.cpp', engine_installed: true, models: [{ id: 'yue2', ready: true, missing: [] }] })
+    : Response.json({})));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const abc = 'X:1\nK:C\nCDEF|';
+  const song = { title: 'Take', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source, cot: 'full', abc } } as Song;
+  const initialData = { song, timestamp: 1 };
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData })));
+  await flush();
+  click(buttonNamed('Render full sequence')!);
+  let finish!: (score: string) => void;
+  transcribe.mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve; }));
+  const recording = { id: 'recording', title: 'Recording', lyrics: '' } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData,
+    request: { id: 1, kind: 'transcribe', song: recording, melodyOnly: true } })));
+  await flush();
+  click(buttonNamed('Continue fragment')!);
+  const codes = () => field('textarea[aria-label="semanticTokens"]')!;
+  type(codes(), '5,6');
+  const replacement = 'X:2\nK:D\nDEFG|';
+  await act(async () => finish(replacement));
+  expect(codes().value).toBe('5,6');
+  expect(field('textarea[aria-label="scoreCardTitle"]')?.value).toBe(replacement);
+  click(buttonNamed('scoreUndo')!);
+  expect(codes().value).toBe('5,6');
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ music_source, abc, semantic_tokens: '5,6' });
+  expect(sent[0]).not.toHaveProperty('parameters');
+});
+
+it('keeps a new audio.cpp prefix and its mode when undoing a score clear', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'audio.cpp', engine_installed: true, models: [{ id: 'yue2', ready: true, missing: [] }],
+  })));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const abc = 'X:1\nK:C\nCDEF|';
+  const song = { title: 'Take', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source, cot: 'full', abc } } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp: 1 } })));
+  await flush();
+  click(buttonNamed('Render full sequence')!);
+  click(host.querySelector('button[aria-label="scoreMore"]')!);
+  click(buttonNamed('clearScore')!);
+  click(buttonNamed('Continue fragment')!);
+  type(field('textarea[aria-label="semanticTokens"]')!, '3,4');
+  click(buttonNamed('scoreUndo')!);
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ abc, cot: 'full', semantic_tokens: '3,4' });
+  expect(sent[0]).not.toHaveProperty('parameters');
+});
+
+it('edits audio.cpp YuE2 prefixes and complete renders without changing the performance draft', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'audio.cpp', engine_installed: true, models: [{ id: 'yue2', ready: true, missing: [] }],
+  })));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const abc = 'X:1\nK:C\nCDEF|';
+  const semantic_sampling = { top_k: 8 };
+  const song = { title: 'Take', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source, abc, cot: 'melody', duration_seconds: 1, semantic_sampling } } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp: 1 } })));
+  await flush();
+  const codes = () => field('textarea[aria-label="semanticTokens"]')!;
+  type(codes(), '0, 32767');
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ abc, cot: 'melody', duration_seconds: 1, semantic_tokens: '0, 32767', semantic_sampling });
+  expect(sent[0]).not.toHaveProperty('parameters');
+  const longer = Array(26).fill('1').join(',');
+  type(codes(), longer);
+  expect(createHeld()).toBe(true);
+  click(buttonNamed('Render full sequence')!);
+  expect(codes().value).toBe(longer);
+  click(buttonNamed('create')!);
+  expect(sent[1]).toMatchObject({ cot: 'off', semantic_tokens: longer, duration_seconds: 1.04, parameters: { semantic_mode: 'complete' } });
+  for (const key of ['abc', 'abc_sampling', 'semantic_sampling']) expect(sent[1]).not.toHaveProperty(key);
+  type(codes(), '\uFEFF1');
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(2);
+  type(codes(), ' \u0085');
+  click(buttonNamed('create')!);
+  expect(sent[2]).toMatchObject({ abc, cot: 'melody', duration_seconds: 1, semantic_sampling });
+  expect(sent[2]).not.toHaveProperty('semantic_tokens');
+  expect(sent[2]).not.toHaveProperty('parameters');
+  type(codes(), '3');
+  expect(listField('Performance')).toBeNull();
+  click(buttonNamed('Continue fragment')!);
+  expect(codes().value).toBe('3');
+  expect(listField('Performance')).not.toBeNull();
+  click(buttonNamed('Render full sequence')!);
+  click(host.querySelector('button[aria-label="resetCreateForm"]')!);
+  expect(codes().value).toBe('');
+  type(codes(), '4');
+  expect(listField('Performance')).not.toBeNull();
+});
+
+it('only renders complete audio.cpp YuE2 codes when supplied, otherwise reuses an editable take', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'audio.cpp', engine_installed: true, models: [{ id: 'yue2', ready: true, missing: [] }],
+  })));
+  const music_source = { kind: 'audio_cpp', model: 'yue2' };
+  const parameters = { semantic_mode: 'complete', lyrics_guidance_scale: 0 };
+  const song = {
+    title: 'Take', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source, cot: 'off', parameters, duration_seconds: 0.08 },
+  } as Song;
+  const supplied = { ...song, generationParams: { ...song.generationParams,
+    semantic_tokens: '0,32767', abc_sampling: { top_k: 2 }, semantic_sampling: { top_k: 4 } } } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song: supplied, timestamp: 1 } })));
+  await flush();
+  expect(listField('Score variety')).toBeNull();
+  expect(listField('Performance')).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ music_source, cot: 'off', semantic_tokens: '0,32767', parameters, duration_seconds: 0.08 });
+  expect(sent[0]).not.toHaveProperty('abc_sampling');
+  expect(sent[0]).not.toHaveProperty('semantic_sampling');
+  type(field('textarea[aria-label="semanticTokens"]')!, '1,2,3');
+  click(buttonNamed('create')!);
+  expect(sent[1]).toMatchObject({ semantic_tokens: '1,2,3', parameters, duration_seconds: 0.12 });
+
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song, timestamp: 2 } })));
+  await flush();
+  expect(listField('Performance')?.value).toBe('Model default');
+  click(buttonNamed('create')!);
+  expect(sent[2]).not.toHaveProperty('semantic_tokens');
+  expect(sent[2]).not.toHaveProperty('duration_seconds');
+  expect(sent[2].parameters).toEqual({ lyrics_guidance_scale: 0 });
+
+  const oneSecond = { ...song, generationParams: { ...song.generationParams, duration_seconds: 1 } } as Song;
+  act(() => root.render(panel({ musicEngine: 'audio.cpp', initialData: { song: oneSecond, timestamp: 3 } })));
+  await flush();
+  click(buttonNamed('create')!);
+  expect(sent[3]).not.toHaveProperty('semantic_tokens');
+  expect(sent[3].duration_seconds).toBe(1);
+  expect(sent[3].parameters).toEqual({ lyrics_guidance_scale: 0 });
+});
+
+it('keeps audio.cpp YuE2 sampling on engine switches but clears it on reuse from HOT-Step', async () => {
+  const audio = { kind: 'audio_cpp', model: 'yue2' };
+  const hot = { kind: 'native', engine: 'hotstep', model: 'hotstep-yue2-q4-k-m' };
+  let status = { instance_id: 'sampling', revision: 0, active: audio, requested: audio, stage: 'ready', elapsed_ms: 0 };
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/v1/music/pair') {
+      if (init?.method === 'POST') {
+        const { music_source } = JSON.parse(String(init.body));
+        status = { ...status, revision: status.revision + 1, active: music_source, requested: music_source };
+      }
+      return Response.json(status);
+    }
+    if (url === '/v1/music/audio-cpp/models') return Response.json({
+      engine: 'audio.cpp', engine_installed: true, models: [{ id: audio.model, ready: true, missing: [] }],
+    });
+    if (url === '/v1/music/native/hotstep/profiles') return Response.json({
+      engine: 'hotstep', engine_installed: true, profiles: [{ id: hot.model, ready: true, missing: [] }],
+    });
+    return Response.json({});
+  }));
+  const abc_sampling = { top_k: 5 };
+  const semantic_sampling = { temperature: 0.75 };
+  const first = { title: 'First', ditModel: 'audio.cpp', style: 'piano', lyrics: 'Morning',
+    generationParams: { music_source: audio, cot: 'full', abc_sampling, semantic_sampling } } as Song;
+  const second = { title: 'Second', ditModel: 'hotstep', style: 'pop', lyrics: 'Night',
+    generationParams: { music_source: hot, cot: 'full' } } as Song;
+  function Editor({ song, timestamp }: { song: Song; timestamp: number }) {
+    const [engine, setEngine] = React.useState<PanelProps['musicEngine']>('audio.cpp');
+    return panel({ musicEngine: engine, onMusicEngineChange: setEngine, initialData: { song, timestamp } });
+  }
+  act(() => root.render(<Editor song={first} timestamp={1} />));
+  await flush();
+  type(field('textarea[aria-label="semanticTokens"]')!, '1,2');
+  click(buttonNamed('Render full sequence')!);
+  chooseEngine('hotstep');
+  await flush();
+  expect(field('textarea[aria-label="semanticTokens"]')?.value).toBe('');
+  type(field('textarea[aria-label="semanticTokens"]')!, '3,4');
+  chooseEngine('audio.cpp');
+  await flush();
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ music_source: audio, abc_sampling, semantic_sampling });
+  expect(sent[0]).not.toHaveProperty('semantic_tokens');
+  chooseEngine('hotstep');
+  await flush();
+  act(() => root.render(<Editor song={second} timestamp={2} />));
+  await flush();
+  chooseEngine('audio.cpp');
+  await flush();
+  expect(listField('Score variety')?.value).toBe('Model default');
+  expect(listField('Performance')?.value).toBe('Model default');
+  click(buttonNamed('create')!);
+  expect(sent[1]).toMatchObject({ music_source: audio, style: 'pop' });
+  expect(sent[1]).not.toHaveProperty('abc_sampling');
+  expect(sent[1]).not.toHaveProperty('semantic_sampling');
+});
+
 it('reuses a packed YuE2 audio.cpp take with its score and token bounds', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({
     engine: 'audio.cpp', engine_installed: true,
@@ -4905,6 +6207,7 @@ it('reuses a packed YuE2 audio.cpp take with its score and token bounds', async 
   const song = {
     title: 'YuE2 take', ditModel: 'audio.cpp', style: 'warm piano', lyrics: '[Verse] Morning',
     generationParams: { music_source, abc, cot: 'full', duration_seconds: 4, seed: 42, steps: 2,
+      abc_sampling: { min_tokens: 200, max_tokens: 400 },
       semantic_sampling: { min_tokens: 100, max_tokens: 100 } },
   } as Song;
   const onMusicEngineChange = vi.fn();
@@ -4912,7 +6215,9 @@ it('reuses a packed YuE2 audio.cpp take with its score and token bounds', async 
   await flush();
   expect(buttonNamed('composeContinue')?.disabled).toBe(true);
   expect(host.textContent).toContain('scoreContinueLocalOnly');
+  expect(listField('Score variety')).toBeNull();
   click(buttonNamed('create')!);
+  expect(sent.at(-1)).not.toHaveProperty('abc_sampling');
   expect(sent.at(-1)).toMatchObject({ music_source, abc, cot: 'full', style: 'warm piano',
     lyrics: '[Verse] Morning', duration_seconds: 4, seed: 42, steps: 2,
     semantic_sampling: { min_tokens: 100, max_tokens: 100 } });
@@ -5020,6 +6325,399 @@ it('restores HOT-Step ACE-Step Turbo with text generation and its saved settings
   expect(sent.at(-1)?.cover_of).toBeUndefined();
 });
 
+describe('Flash composition without playback', () => {
+  const model = 'flash-compose';
+  const abc = 'X:1\nK:C\nCDEF|';
+  const stream = nightRecipe.fields[0];
+  const score = { key: 'generate_score', type: 'boolean', default: true, label: { en: 'Generate score' } };
+  const plugin = { key: 'flash_solver', type: 'select', group: 'flash_plugins', label: { en: 'Solver' },
+    options: ['native', 'custom'], default: 'native' };
+
+  async function renderFlash(engine: 'hotstep' | 'audio.cpp' | 'acemusic-cpp', options: {
+    runtime?: string; ready?: boolean; savedScore?: string; plugins?: boolean; stream?: boolean;
+    offlineConflict?: boolean;
+  } = {}) {
+    const audio = engine === 'audio.cpp';
+    const recipe = { ...nightNative, family: 'ace_music', abc: audio,
+      adapter_runtime: options.runtime ?? (audio ? undefined : 'flash-server'),
+      fields: [...nightNative.fields, ...(options.stream === false ? [] : [stream]),
+        { key: 'redo', type: 'boolean', default: true, label: { en: 'Redo' } },
+        ...(options.offlineConflict ? [
+          { key: 'stage_release', type: 'boolean', default: false, label: { en: 'Release' }, when: { stream: false } },
+          { key: 'pipeline_overlap', type: 'select', default: 'off', options: ['off', 'on'],
+            label: { en: 'Overlap' }, when: { stream: false } },
+        ] : []),
+        ...(audio ? [score] : options.plugins === false ? [] : [plugin])] };
+    const profile = { id: model, recipe, ready: options.ready !== false, missing: [], adapters: ['soft'],
+      flash_extra: audio ? { id: 'hoppou_v3', ready: true, missing_bytes: 0 } : undefined };
+    const posts: { url: string; body: { model: string; stop_after: string; request: YueRequest } }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts.push({ url, body: JSON.parse(String(init.body)) });
+        return Response.json({ abc: 'X:2', semantic_codes: '3,4' });
+      }
+      return Response.json({ engine, engine_installed: true, [audio ? 'models' : 'profiles']: [profile] });
+    }));
+    const music_source = audio ? { kind: 'audio_cpp', model } : { kind: 'native', engine, model };
+    const song = { title: 'Take', ditModel: engine, style: 'funk', lyrics: 'Sunrise',
+      generationParams: { music_source, recipe, seed: 42, duration_seconds: 63, abc: options.savedScore,
+        parameters: audio ? { hoppou_v3_scale: 0.4,
+          ...(options.offlineConflict ? { stage_release: true, pipeline_overlap: 'on' } : {}),
+        } : { adapter: 'soft', adapter_scale: 0.6, flash_solver: 'custom' } },
+    } as Song;
+    const onGenerateFlashStream = vi.fn();
+    const render = (queueBusy: boolean) => act(() => root.render(panel({ musicEngine: engine, queueBusy,
+      initialData: { song, timestamp: 1 }, onGenerateFlashStream })));
+    render(false);
+    await flush();
+    return { posts, onGenerateFlashStream, render, music_source };
+  }
+
+  it.each([
+    ['hotstep', { runtime: 'flash-corpus' }], ['hotstep', { plugins: false }],
+    ['hotstep', { ready: false }], ['audio.cpp', { stream: false }], ['acemusic-cpp', {}],
+  ] as const)('does not offer composition for unsupported or unavailable %s %j', async (engine, options) => {
+    await renderFlash(engine, options);
+    expect(buttonNamed('Get codes')).toBeUndefined();
+    expect(buttonNamed('Score only')).toBeUndefined();
+  });
+
+  it('blocks composition on a paused engine even with a ready profile', async () => {
+    enginePaused = true;
+    const { posts, render } = await renderFlash('audio.cpp');
+    expect(buttonNamed('Score only')!.disabled).toBe(true);
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    enginePaused = false;
+    render(false);
+    expect(buttonNamed('Get codes')!.disabled).toBe(false);
+    expect(posts).toHaveLength(0);
+  });
+
+  it('validates hidden offline settings without blocking a valid streamed Create', async () => {
+    const { posts, onGenerateFlashStream } = await renderFlash('audio.cpp', { offlineConflict: true });
+    expect(buttonNamed('Score only')!.disabled).toBe(true);
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    click(buttonNamed('create')!);
+    expect(onGenerateFlashStream).toHaveBeenCalledOnce();
+    const { parameters } = onGenerateFlashStream.mock.calls[0][0];
+    expect(parameters.stream).toBe(true);
+    expect(parameters).not.toHaveProperty('stage_release');
+    expect(parameters).not.toHaveProperty('pipeline_overlap');
+    expect(posts).toHaveLength(0);
+  });
+
+  it('limits normalized Flash text by UTF-8 bytes and ignores muted lyrics', async () => {
+    const { posts } = await renderFlash('hotstep');
+    const style = field('textarea[data-create-field="style"]')!;
+    const lyrics = field('textarea[data-create-field="lyrics"]')!;
+    const caption = 'я'.repeat(2048);
+    const verse = 'я'.repeat(8192);
+    type(style, caption + 'a');
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    type(style, ' ' + caption + ', ');
+    type(lyrics, ' ' + verse + ' ');
+    expect(buttonNamed('Get codes')!.disabled).toBe(false);
+    type(lyrics, verse + 'a');
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    click(instrumentalSwitch()!);
+    click(buttonNamed('Get codes')!);
+    await flush();
+    expect(posts[0].body.request).toMatchObject({ style: caption, lyrics: '', instrumental_only: true });
+  });
+
+  it('uses the current HOT-Step draft offline without changing subsequent streamed Create', async () => {
+    const { posts, render, music_source, onGenerateFlashStream } = await renderFlash('hotstep');
+    expect(buttonNamed('Score only')).toBeUndefined();
+    render(true);
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    render(false);
+    const style = field('textarea[data-create-field="style"]')!;
+    type(style, ' ');
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    type(style, '  new funk, ');
+    click(instrumentalSwitch()!);
+    expect(posts).toHaveLength(0);
+    click(buttonNamed('Get codes')!);
+    await flush();
+    const parameters = { adapter: 'soft', adapter_scale: 0.6, flash_solver: 'custom', stream: false };
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ url: '/v1/music/recipes/hotstep/compose', body: { model, stop_after: 'semantic',
+      request: { music_source, style: 'new funk', lyrics: '', instrumental_only: true, seed: 42, duration_seconds: 63 } } });
+    expect(posts[0].body.request.parameters).toEqual(parameters);
+    expect(sent).toHaveLength(0);
+    expect(onGenerateFlashStream).not.toHaveBeenCalled();
+    click(buttonNamed('create')!);
+    expect(onGenerateFlashStream).toHaveBeenCalledExactlyOnceWith({
+      ...posts[0].body.request, parameters: { ...parameters, stream: true, redo: true },
+    });
+  });
+
+  const maxScore = 'K:C\nz|%a' + 'я'.repeat(16380);
+  it.each([
+    ['missing key', 'X:1\nCDEF|'],
+    ['empty key', 'K: % C\nCDEF|'],
+    ['incomplete bar', 'CDEF|\nK:C\nCDEF % |'],
+    ['annotations only', 'K:C\nw: ABC|\n"Am"!accent!+C+[K:G]|'],
+    ['opening marker', abc + '<abc>'],
+    ['closing marker', abc + '</abc>'],
+    ['control marker', abc + '<|'],
+    ['null byte', abc + '\0'],
+    ['oversized UTF-8', maxScore + 'a'],
+  ])('blocks active Flash ABC with %s but ignores it when disabled', async (_, savedScore) => {
+    const { posts } = await renderFlash('audio.cpp', { savedScore });
+    expect(buttonNamed('Get codes')!.disabled).toBe(true);
+    expect(buttonNamed('Score only')).toBeUndefined();
+    click(buttonNamed('Get codes')!);
+    expect(posts).toHaveLength(0);
+    click(host.querySelector('[role="switch"][aria-label="Use the saved score (ABC)"]')!);
+    expect(buttonNamed('Score only')!.disabled).toBe(false);
+    click(buttonNamed('Get codes')!);
+    await flush();
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.request).not.toHaveProperty('abc');
+  });
+
+  it('accepts a complete rest bar at the Flash ABC byte limit', async () => {
+    const { posts } = await renderFlash('audio.cpp', { savedScore: maxScore });
+    click(buttonNamed('Get codes')!);
+    await flush();
+    expect(posts[0].body.request.abc).toBe(maxScore);
+  });
+
+  it('uses only active saved ABC and allows audio.cpp score generation when enabled', async () => {
+    const { posts, music_source, onGenerateFlashStream } = await renderFlash('audio.cpp', { savedScore: abc });
+    expect(buttonNamed('Score only')).toBeUndefined();
+    click(buttonNamed('Get codes')!);
+    await flush();
+    expect(posts[0]).toMatchObject({ url: '/v1/music/recipes/audio.cpp/compose', body: { model, stop_after: 'semantic',
+      request: { music_source, abc, lyrics: 'Sunrise', parameters: { hoppou_v3_scale: 0.4, stream: false } } } });
+    click(host.querySelector('[role="switch"][aria-label="Use the saved score (ABC)"]')!);
+    click(buttonNamed('Score only')!);
+    await flush();
+    expect(posts[1].body).toMatchObject({ stop_after: 'abc', request: { parameters: { generate_score: true } } });
+    expect(posts[1].body.request).not.toHaveProperty('abc');
+    click(host.querySelector('[role="switch"][aria-label="Generate score"]')!);
+    expect(buttonNamed('Score only')).toBeUndefined();
+    expect(sent).toHaveLength(0);
+    expect(onGenerateFlashStream).not.toHaveBeenCalled();
+  });
+});
+
+describe('optional HOT-Step Flash hiss reduction', () => {
+  const catalogue = '/v1/music/native/hotstep/profiles';
+  const model = 'ace-flash';
+  const install = `/v1/music/native/hotstep/${model}/install`;
+  const writes: string[] = [];
+  let nativeReads: number;
+  let pendingInstall: Promise<Response> | undefined;
+  let pendingCatalogue: Promise<void> | undefined;
+  let state: 'missing' | 'failed' | 'installing' | 'ready';
+
+  function renderFlash(id = model, timestamp = 1, props: PanelProps = {}) {
+    const song = { title: 'Take', ditModel: 'hotstep', style: 'funk', lyrics: 'Sunrise',
+      generationParams: { music_source: { kind: 'native', engine: 'hotstep', model: id }, parameters: { hissy_strength: 0.3 } },
+    } as Song;
+    act(() => root.render(panel({ musicEngine: 'hotstep', initialData: { song, timestamp }, ...props })));
+  }
+
+  beforeEach(() => {
+    queryClient.clear();
+    writes.length = 0;
+    nativeReads = 0;
+    pendingInstall = undefined;
+    pendingCatalogue = undefined;
+    state = 'missing';
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' || init?.method === 'DELETE') {
+        writes.push(`${init.method} ${url} ${init.body}`);
+        if (init.method === 'POST' && pendingInstall) return pendingInstall;
+        if (state === 'failed') return Response.json({ error: 'No space' }, { status: 409 });
+        state = init.method === 'DELETE' ? 'missing' : 'ready';
+        return Response.json({ ready: true });
+      }
+      if (url !== catalogue) return Response.json({});
+      if (!new Headers(init?.headers).has('x-hub-skip')) nativeReads++;
+      else if (pendingCatalogue) await pendingCatalogue;
+      const installing = state === 'installing';
+      const ready = state === 'ready';
+      const recipe = { ...nightNative, family: 'ace_music', title: 'ACE Flash', abc: false, adapter_runtime: 'flash-corpus',
+        fields: [...nightNative.fields, nightRecipe.fields[0], ...(ready ? [{ key: 'hissy_strength', type: 'number', control: 'slider',
+          min: 0, max: 1, step: 0.1, default: 0, label: { en: 'Hiss strength' } }] : [])] };
+      return Response.json({ engine: 'hotstep', engine_installed: true, profiles: [
+        { id: model, recipe, ready: !installing, installing, missing: [], adapters: ['soft'], installable: true,
+          install_path: install, hissyfilter: { ready, missing_bytes: ready ? 0 : 100000000 } },
+        { id: 'legacy', recipe: { ...recipe, variant: 'Legacy' }, ready: true, missing: [], installable: true,
+          install_path: '/v1/music/native/hotstep/legacy/install' },
+      ] });
+    }));
+  });
+
+  it('routes only the explicit streamed Create to Flash, not continuous repeats', async () => {
+    const onGenerateFlashStream = vi.fn();
+    renderFlash(model, 1, { onGenerateFlashStream, activeJobCount: 2 });
+    await flush();
+    click(host.querySelector('button[aria-label="More: create without stopping"]')!);
+    click(document.querySelector('[role="switch"][aria-label="Create without stopping"]')!);
+    click(buttonNamed('create')!);
+    expect(onGenerateFlashStream).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      parameters: expect.objectContaining({ stream: true }), music_source: { kind: 'native', engine: 'hotstep', model },
+    }));
+    expect(sent).toHaveLength(0);
+    renderFlash(model, 1, { onGenerateFlashStream, activeJobCount: 0 });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].parameters?.stream).toBe(true);
+    expect(onGenerateFlashStream).toHaveBeenCalledOnce();
+  });
+
+  it.each(['disabled', 'offline'])('uses ordinary Create when Flash is %s', async mode => {
+    const onGenerateFlashStream = vi.fn();
+    renderFlash(model, 1, { onGenerateFlashStream });
+    await flush();
+    if (mode === 'offline') chooseOption('Adapter', 'soft');
+    else click(host.querySelector('[role="switch"][aria-label="Stream"]')!);
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    expect(onGenerateFlashStream).not.toHaveBeenCalled();
+  });
+
+  it('does not claim streaming audio.cpp recipes from other families', async () => {
+    nightCatalogues();
+    const onGenerateFlashStream = vi.fn();
+    act(() => root.render(panel({ musicEngine: 'audio.cpp', onGenerateFlashStream })));
+    await flush();
+    type(field('textarea[data-create-field="style"]')!, 'indie');
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].parameters?.stream).toBe(true);
+    expect(onGenerateFlashStream).not.toHaveBeenCalled();
+  });
+
+  it('generates without the filter, downloads it separately and uses the returned slider', async () => {
+    renderFlash();
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('Hiss reduction')).toBeDefined(); });
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toHaveProperty('parameters.hissy_strength');
+    expect(sent[0].parameters?.stream).toBe(true);
+    click(buttonNamed('Hiss reduction')!);
+    const slider = 'input[type="range"][aria-label="Hiss strength"]';
+    await vi.waitFor(async () => { await flush(); expect(field(slider)).toBeTruthy(); });
+    expect(writes).toEqual([`POST ${install}?hissyfilter=true ${JSON.stringify({ model })}`]);
+    expect(sent).toHaveLength(1);
+    type(field(slider)!, '0.7');
+    click(buttonNamed('create')!);
+    expect(sent.at(-1)?.parameters).toMatchObject({ hissy_strength: 0.7 });
+  });
+
+  it('keeps generation available on rejection and hides the offer for LoRA and legacy profiles', async () => {
+    state = 'failed';
+    renderFlash();
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('Hiss reduction')).toBeDefined(); });
+    click(buttonNamed('Hiss reduction')!);
+    await flush();
+    expect(writes).toHaveLength(1);
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    chooseOption('Adapter', 'soft');
+    expect(buttonNamed('Hiss reduction')).toBeUndefined();
+    renderFlash('legacy', 2);
+    await flush();
+    expect(buttonNamed('Hiss reduction')).toBeUndefined();
+    click(buttonNamed('create')!);
+    expect(sent.at(-1)?.music_source).toMatchObject({ model: 'legacy' });
+  });
+
+  it('keeps cancellation when LoRA is selected before the install request returns', async () => {
+    let confirmInstall!: (response: Response) => void;
+    pendingInstall = new Promise(resolve => { confirmInstall = resolve; });
+    renderFlash();
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('Hiss reduction')).toBeDefined(); });
+    click(buttonNamed('Hiss reduction')!);
+    chooseOption('Adapter', 'soft');
+    expect(host.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    state = 'installing';
+    confirmInstall(Response.json({ installing: true }));
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('cancelDownload')).toBeDefined(); });
+    click(buttonNamed('cancelDownload')!);
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('cancelDownload')).toBeUndefined(); });
+    expect(writes).toEqual([
+      `POST ${install}?hissyfilter=true ${JSON.stringify({ model })}`,
+      `DELETE /v1/music/native/hotstep/install ${JSON.stringify({ model })}`,
+    ]);
+    expect(buttonNamed('Hiss reduction')).toBeUndefined();
+  });
+
+  it('blocks a duplicate install from stale idle data and allows cancellation after the catalogue catches up', async () => {
+    state = 'installing';
+    const queryKey = ['catalogue', catalogue];
+    queryClient.setQueryData(queryKey, { models: [
+      { id: model, ready: true, installing: false, hissyfilter: { ready: false, missing_bytes: 100000000 } },
+    ] });
+    let releaseCatalogue!: () => void;
+    pendingCatalogue = new Promise<void>(resolve => { releaseCatalogue = resolve; });
+    renderFlash();
+    await vi.waitFor(async () => {
+      await flush();
+      expect(queryClient.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+      expect(buttonNamed('Hiss reduction')?.disabled).toBe(true);
+    });
+    click(buttonNamed('Hiss reduction')!);
+    expect(writes).toEqual([]);
+    releaseCatalogue();
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('cancelDownload')?.disabled).toBe(false); });
+    click(buttonNamed('cancelDownload')!);
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('Hiss reduction')?.disabled).toBe(false); });
+    expect(writes).toEqual([`DELETE /v1/music/native/hotstep/install ${JSON.stringify({ model })}`]);
+  });
+
+  it('does not refresh an active profile from a stale idle catalogue while settings are folded', async () => {
+    localStorage.setItem('studio.createFolded', JSON.stringify(['native-settings']));
+    queryClient.setQueryData(['catalogue', catalogue], { models: [
+      { id: model, ready: true, installing: false, hissyfilter: { ready: false, missing_bytes: 100000000 } },
+    ] });
+    state = 'installing';
+    renderFlash();
+    await flush();
+    await flush();
+    expect(host.querySelector('[data-create-field="parameters"]')).toBeNull();
+    expect(nativeReads).toBe(1);
+  });
+
+  it.each(['ready', 'missing'] as const)('restores generation when a folded filter download ends: %s', async terminal => {
+    state = 'installing';
+    renderFlash();
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('cancelDownload')).toBeDefined(); });
+    const card = host.querySelector('[data-create-field="parameters"]')!.parentElement!.parentElement!;
+    click(card.querySelector('button[aria-expanded="true"]')!);
+    expect(host.querySelector('[data-create-field="parameters"]')).toBeNull();
+    state = terminal;
+    await vi.waitFor(async () => {
+      await flush();
+      expect(nativeReads).toBe(2);
+      expect(buttonNamed('create')?.disabled).toBe(false);
+      expect(createHeld()).toBe(false);
+    }, { timeout: 3000 });
+    expect(host.querySelector('[data-create-field="parameters"]')).toBeNull();
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(1);
+    if (terminal === 'ready') expect(sent[0].parameters).toMatchObject({ hissy_strength: 0.3 });
+    else expect(sent[0]).not.toHaveProperty('parameters.hissy_strength');
+  });
+
+  it('shows one cancellation during a filter download even with LoRA and restores generation', async () => {
+    state = 'installing';
+    renderFlash();
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('cancelDownload')).toBeDefined(); });
+    chooseOption('Adapter', 'soft');
+    expect(host.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    click(buttonNamed('cancelDownload')!);
+    await vi.waitFor(async () => { await flush(); expect(buttonNamed('cancelDownload')).toBeUndefined(); });
+    expect(writes).toEqual([`DELETE /v1/music/native/hotstep/install ${JSON.stringify({ model })}`]);
+    click(buttonNamed('create')!);
+    expect(sent.at(-1)?.parameters).toMatchObject({ adapter: 'soft' });
+  });
+});
+
 it('restores HOT-Step cover source and lead sheet from a saved take', async () => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url === '/v1/music/native/hotstep/profiles' ? {
     engine: 'hotstep', engine_installed: true,
@@ -5042,6 +6740,145 @@ it('restores HOT-Step cover source and lead sheet from a saved take', async () =
     music_source: { kind: 'native', engine: 'hotstep', model: 'heartmula-mulacover' }, cover_of: 'recording-original',
     abc, duration_seconds: 4, steps: 10, seed: 42, cfg_scale: 1.5, output_format: 'flac',
   });
+});
+
+it('bypasses an invalid HOT-Step score only while codes are present and keeps newer codes on undo', async () => {
+  const model = 'hotstep-yue2-q4-k-m';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url === '/v1/score/check') return Response.json({ problem: { code: 'no_voice_bars', fixable: false } });
+    if (url === '/v1/music/native/hotstep/profiles') return Response.json({
+      engine: 'hotstep', engine_installed: true,
+      profiles: [{ id: model, label: 'YuE2 HOT-Step', ready: true, missing: [] }],
+    });
+    return Response.json({});
+  }));
+  const music_source = { kind: 'native', engine: 'hotstep', model };
+  const abc = 'X:1\nK:C\n';
+  const song = { title: 'Take', ditModel: 'hotstep', style: 'pop', lyrics: 'Morning',
+    generationParams: { music_source, cot: 'full', abc } } as Song;
+  act(() => root.render(panel({ musicEngine: 'hotstep', initialData: { song, timestamp: 1 } })));
+  await flush();
+  const codes = () => field('textarea[aria-label="semanticTokens"]')!;
+  const checkBlocked = () => vi.waitFor(async () => {
+    await flush();
+    expect(host.textContent).toContain('scoreNoVoiceBars');
+    expect(buttonNamed('create')!.disabled).toBe(true);
+  }, { timeout: 3000 });
+  await checkBlocked();
+  type(codes(), '1,2');
+  expect(buttonNamed('create')!.disabled).toBe(false);
+  click(buttonNamed('scoreChangeMelody')!);
+  expect(codes().value).toBe('');
+  type(codes(), '3,4');
+  click(buttonNamed('scoreUndo')!);
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ semantic_tokens: '3,4', abc: abc.trim(), cot: 'full' });
+  type(codes(), '');
+  await checkBlocked();
+});
+
+it('validates pasted HOT-Step YuE2 codes with planning off and restores guidance when cleared', async () => {
+  const model = 'hotstep-yue2-q4-k-m';
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'hotstep', engine_installed: true,
+    profiles: [{ id: model, label: 'YuE2 HOT-Step', ready: true, missing: [], lyrics_guidance: true }],
+  })));
+  const music_source = { kind: 'native', engine: 'hotstep', model };
+  const song = { title: 'Take', ditModel: 'hotstep', style: 'pop', lyrics: 'Morning',
+    generationParams: { music_source, cot: 'off', duration_seconds: 1, parameters: { cfg_lyrics: 3, plan_follow_tags: true } } } as Song;
+  act(() => root.render(panel({ musicEngine: 'hotstep', initialData: { song, timestamp: 1 } })));
+  await flush();
+  const codes = () => field('textarea[aria-label="semanticTokens"]')!;
+  for (const invalid of ['1 2 3', '-1', '32768', '1, ,3', '1,', Array(26).fill('0').join(',')]) {
+    type(codes(), invalid);
+    expect(codes().getAttribute('aria-invalid')).toBe('true');
+    expect(createHeld()).toBe(true);
+  }
+  click(buttonNamed('create')!);
+  expect(sent).toHaveLength(0);
+  type(codes(), '0, \n32767');
+  type(field('textarea[aria-label="styleCardTitle"]')!, '');
+  expect(createHeld()).toBe(true);
+  type(field('textarea[aria-label="styleCardTitle"]')!, 'pop');
+  click(buttonNamed('create')!);
+  expect(sent[0]).toMatchObject({ music_source, semantic_tokens: '0, \n32767', duration_seconds: 1, cot: 'off' });
+  expect(sent[0]).not.toHaveProperty('parameters');
+  for (const empty of ['  ', '']) {
+    type(codes(), empty);
+    click(buttonNamed('create')!);
+    expect(sent.at(-1)).not.toHaveProperty('semantic_tokens');
+    expect(sent.at(-1)?.parameters).toEqual({ cfg_lyrics: 3 });
+  }
+});
+
+it.each([
+  { mode: 'default', saved: false, bypass: {} },
+  { mode: 'replay', saved: true, bypass: {} },
+  { mode: 'off', saved: true, bypass: { cot: 'off' } },
+  { mode: 'ABC', saved: true, bypass: { abc: 'X:1\nK:C\nCDEF|' } },
+  { mode: 'tokens', saved: true, bypass: { semantic_tokens: '1,2,3' } },
+])('sends HOT-Step YuE2 tag planning only when active: $mode', async ({ mode, saved, bypass }) => {
+  const model = 'hotstep-yue2-q4-k-m';
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'hotstep', engine_installed: true,
+    profiles: [{ id: model, label: 'YuE2 HOT-Step', ready: true, missing: [], lyrics_guidance: true }],
+  })));
+  const music_source = { kind: 'native', engine: 'hotstep', model };
+  const song = {
+    title: 'Tagged take', ditModel: 'hotstep', style: 'piano pop', lyrics: '[Verse]\nHold the light\n[Chorus]\nShine',
+    generationParams: { music_source, cot: 'full', ...bypass,
+      abc_sampling: { temperature: 0.7 },
+      parameters: { cfg_lyrics: 3, lyrics_guidance_scale: 1, ...(saved ? { plan_follow_tags: true } : {}) } },
+  } as Song;
+  act(() => root.render(panel({ musicEngine: 'hotstep', initialData: { song, timestamp: 1 } })));
+  await flush();
+  const choice = () => document.querySelector<HTMLInputElement>('input[name="plan_follow_tags"]')!;
+  expect(choice().checked).toBe(saved);
+  expect(choice().disabled).toBe(Object.keys(bypass).length > 0);
+  expect(listField('Score variety')).toBeNull();
+  click(buttonNamed('create')!);
+  expect(sent.at(-1)).not.toHaveProperty('abc_sampling');
+  expect(sent.at(-1)).toMatchObject({ music_source, ...bypass });
+  expect(sent.at(-1)?.parameters).toEqual(mode === 'tokens' ? undefined
+    : mode === 'replay' ? { cfg_lyrics: 3, plan_follow_tags: true } : { cfg_lyrics: 3 });
+  if (mode === 'default') {
+    click(choice());
+    click(buttonNamed('create')!);
+    expect(sent.at(-1)?.parameters).toEqual({ cfg_lyrics: 3, plan_follow_tags: true });
+    click(host.querySelector('button[aria-label="resetCreateForm"]')!);
+    await flush();
+    expect(choice().checked).toBe(false);
+    type(field('textarea[aria-label="styleCardTitle"]')!, 'piano pop');
+    type(field('textarea[aria-label="lyrics"]')!, '[Verse]\nNew words');
+    const before = sent.length;
+    click(buttonNamed('create')!);
+    expect(sent).toHaveLength(before + 1);
+    expect(sent.at(-1)?.music_source).toEqual(music_source);
+    expect(sent.at(-1)?.parameters?.plan_follow_tags).toBeUndefined();
+  }
+});
+
+it.each(['yue2-cpp', 'openrouter'] as const)('clears HOT-Step tag planning when reusing %s settings', async ditModel => {
+  const model = 'hotstep-yue2-q4-k-m';
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    engine: 'hotstep', engine_installed: true,
+    profiles: [{ id: model, label: 'YuE2 HOT-Step', ready: true, missing: [] }],
+  })));
+  const music_source = { kind: 'native', engine: 'hotstep', model };
+  const song = { title: 'Tagged take', ditModel: 'hotstep', style: 'pop', lyrics: '[Verse]\nShine',
+    generationParams: { music_source, cot: 'full' } } as Song;
+  act(() => root.render(panel({ musicEngine: 'hotstep', initialData: { song, timestamp: 1 } })));
+  await flush();
+  const choice = () => host.querySelector<HTMLInputElement>('input[name="plan_follow_tags"]')!;
+  click(choice());
+  expect(choice().checked).toBe(true);
+  const other = { ...song, ditModel, title: 'Other take', generationParams: { cot: 'full' } } as Song;
+  act(() => root.render(panel({ musicEngine: 'hotstep', initialData: { song: other, timestamp: 2 } })));
+  await flush();
+  expect(choice().checked).toBe(false);
+  click(buttonNamed('create')!);
+  expect(sent.at(-1)).toMatchObject({ music_source });
+  expect(sent.at(-1)?.parameters?.plan_follow_tags).toBeUndefined();
 });
 
 it('restores a HOT-Step YuE2 score with its own sampling and no cover source', async () => {
@@ -5311,6 +7148,62 @@ it('refuses an inexact seed before changing the MCP form or drawing a replacemen
   type(field('input[aria-label="lmSeedYue"]')!, '9007199254740991');
   click(buttonNamed('create')!);
   expect(sent.at(-1)).toMatchObject({ seed: 0, lm_seed: Number.MAX_SAFE_INTEGER });
+});
+
+it('sends the YuE2 lyric timing choice before the first score and keeps it while scoring is off', async () => {
+  act(() => root.render(panel({})));
+  await flush();
+  const set = (fields: Record<string, unknown>) => act(() => { bridgeCommands.get('create_set')!({ fields }); });
+  set({ style: 'folk', lyrics: 'First words', cot: 'full' });
+  click(buttonNamed('advanced')!);
+  const timing = () => host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Words follow the score"]')!;
+  expect(timing().disabled).toBe(false);
+  expect(timing().getAttribute('aria-checked')).toBe('true');
+  click(timing());
+  expect(bridgeCommands.get('create_get')!({})).toMatchObject({
+    fields: { lyric_timing: false }, request: { lyric_timing: false },
+  });
+  click(buttonNamed('create')!);
+  expect(sent.at(-1)).toMatchObject({ lyric_timing: false });
+  expect(sent.at(-1)).not.toHaveProperty('abc');
+  set({ cot: 'off' });
+  expect(timing().disabled).toBe(true);
+  expect(timing().getAttribute('aria-checked')).toBe('false');
+  set({ cot: 'full' });
+  expect(timing().disabled).toBe(false);
+  expect(timing().getAttribute('aria-checked')).toBe('false');
+  click(buttonNamed('resetToDefaults')!);
+  expect(timing().getAttribute('aria-checked')).toBe('true');
+});
+
+it('keeps lyric timing across new prompts, remounts and legacy songs until explicitly changed or reset', async () => {
+  act(() => root.render(panel({})));
+  await flush();
+  const read = () => bridgeCommands.get('create_get')!({}) as { request: YueRequest };
+  act(() => { bridgeCommands.get('create_set')!({ fields: { lyric_timing: false } }); });
+  click(host.querySelector('button[title="resetPrompt"]')!);
+  expect(read().request.lyric_timing).toBe(false);
+  act(() => root.render(null));
+  act(() => root.render(panel({})));
+  await flush();
+  expect(read().request.lyric_timing).toBe(false);
+
+  const reuse = async (timestamp: number, generationParams: Record<string, unknown>) => {
+    const song = { id: 'timing', title: 'Timing', ditModel: 'yue2-cpp', style: 'folk', lyrics: 'Words', generationParams } as Song;
+    act(() => root.render(panel({ initialData: { song, timestamp } })));
+    await flush();
+  };
+  await reuse(1, {});
+  expect(read().request.lyric_timing).toBe(false);
+  await reuse(2, { lyric_timing: 'true' });
+  expect(read().request.lyric_timing).toBe(false);
+  await reuse(3, { lyric_timing: true });
+  expect(read().request).not.toHaveProperty('lyric_timing');
+  await reuse(4, { lyric_timing: false });
+  expect(read().request.lyric_timing).toBe(false);
+  click(host.querySelector('button[aria-label="resetCreateForm"]')!);
+  expect(bridgeCommands.get('create_get')!({})).toMatchObject({ fields: { lyric_timing: true } });
+  expect(read().request).not.toHaveProperty('lyric_timing');
 });
 
 it('keeps saved duration and current library text when reusing a YuE2 song', async () => {

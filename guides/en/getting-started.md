@@ -73,7 +73,7 @@ The finished song appears in **Library**. If the chosen engine returned a score,
 from the song view.
 
 To try **ACE Music V1 Flash** instead, choose that family in **Create** and start with the
-recommended **Serveurperso · acemusic.cpp** variant and **Low VRAM: Auto** when available.
+recommended **acemusic.cpp** engine and **Low VRAM: Auto** when available.
 Install only the selected variant. The [Flash walkthrough](creating-music.md#ace-music-v1-flash)
 has a starting prompt and shows which engine takes an ABC score or a LoRA.
 
@@ -86,6 +86,25 @@ Windows 10 builds that refuse Microsoft's small bootstrapper (error 0x80040902),
 fails and the installer says so. Install WebView2 from Microsoft's standalone installer,
 [Evergreen Standalone x64](https://go.microsoft.com/fwlink/p/?LinkId=2124701), then run the
 studio's installer again.
+
+### Customize interface text
+
+You can replace individual labels without rebuilding Studio. In your Studio data
+folder (see below), create a `locales` folder. With English selected, save this
+as `locales/en.json` in UTF-8 and reopen Studio:
+
+```json
+{"language":"en","strings":{"library":"La mia musica"}}
+```
+
+The Library button now reads **La mia musica**. The language code must match
+the filename and the selected language: `en`, `ru`, `zh`, `ja`, `ko`, `pt`,
+`hu`, `de` or `sl`. This replaces entries in the shared dictionary, not the
+whole interface or the language list. For keys, see [the English dictionary](../../app/i18n/en.ts).
+Keep placeholders such as `{count}` unchanged. Use plain text, up to 4,096
+characters per label and 1 MiB per file. Do not include private information:
+other clients connected to your Studio can also read these labels.
+To restore the built-in text, rename the file and reopen Studio.
 
 ### Upgrade a custom Studio data folder
 

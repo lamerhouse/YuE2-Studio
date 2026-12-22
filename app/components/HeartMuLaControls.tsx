@@ -4,7 +4,6 @@ import { apiUrl } from '../services/apiBase';
 import { formatGigabytes } from '../services/fileSize';
 import { queryClient, useCatalogue, type CatalogueModel } from '../services/studioQueries';
 import { useI18n } from '../context/I18nContext';
-import { nativeMusicSourceStrings } from '../i18n/musicSource';
 import { nativeModelSetStrings } from '../i18n/nativeModelSet';
 import { createTextStrings } from '../i18n/ruFixCreateText';
 import { WorkProgress } from './WorkProgress';
@@ -43,6 +42,7 @@ const labels: Record<string, readonly string[]> = {
   pt: ['Temperatura', createTextStrings.pt.createTopK, 'Duração do trecho do codec (s)', 'Orientação do codec'],
   hu: ['Hőmérséklet', createTextStrings.hu.createTopK, 'Kodekrész hossza (mp)', 'Kodekirányítás'],
   de: ['Temperatur', 'Top-k', 'Codec-Blocklänge (s)', 'Codec-Guidance'],
+  sl: ['Temperatura', 'Top-k', 'Dolžina bloka kodeka (s)', 'Vodenje kodeka'],
   it: ['Temperatura', createTextStrings.it.createTopK, 'Durata del segmento del codec (s)', 'Guida del codec'],
 };
 
@@ -97,6 +97,7 @@ const installLabels: Record<string, readonly [string, string]> = {
   pt: ['Instalar HeartMuLa', 'Instalando HeartMuLa…'],
   hu: ['HeartMuLa telepítése', 'HeartMuLa telepítése…'],
   de: ['HeartMuLa installieren', 'HeartMuLa wird installiert …'],
+  sl: ['Namesti HeartMuLa', 'Nameščam HeartMuLa …'],
   it: ['Installa HeartMuLa', 'Installazione di HeartMuLa…'],
 };
 
@@ -104,7 +105,7 @@ type LegacyManagedModel = 'heartmula' | 'stable_audio' | 'stable-audio-3-medium'
   | 'hotstep-minimax-music3' | 'hotstep-ace-step-1.5' | 'hotstep-yue2-q4-k-m' | 'yue2' | 'ace_step' | 'soulx_singer' | 'soulx_singer_svc';
 type ModelInstallTarget =
   | { model: LegacyManagedModel; target?: never }
-  | { model: string; target: { catalogue: string; installPath: string; label: string } };
+  | { model: string; target: { catalogue: string; installPath: string; label: string; hissyfilter?: true; extra?: 'hoppou_v3' | 'tokenizer' } };
 
 // A save and its catalogue verification can outlive the tool pane that started them.
 const verifyingDevices = new Map<string, { stopWatching?: () => void }>();
@@ -150,11 +151,11 @@ export function useAudioInstallDevice(url: string, refreshCatalogue?: () => Prom
   return { installDisabled, onDeviceSavePhase };
 }
 
-export type AudioInstallAttempt = { model: string; url: string } & (
+export type AudioInstallAttempt = { model: string; url: string; extraRequest?: AbortController } & (
   { phase: 'starting' } | { phase: 'pending'; updates: number; cancelled?: true }
 );
 
-export function AudioCppModelInstall({ model, bytes, licenseUrl, language, onInstalled, target, secondary, compact, fit, offline = false, idleMs, windowRow, canInstall = true, installDisabled = false }: ModelInstallTarget & {
+type ModelInstallProps = ModelInstallTarget & {
   bytes: number;
   licenseUrl?: string;
   language: string;
@@ -173,7 +174,27 @@ export function AudioCppModelInstall({ model, bytes, licenseUrl, language, onIns
     { setPendingInstalls: Dispatch<SetStateAction<number>> } |
     { attempt: AudioInstallAttempt | null; setAttempt: Dispatch<SetStateAction<AudioInstallAttempt | null>>; refreshCatalogue: () => Promise<unknown> }
   );
-}) {
+};
+
+const flashInstallPaths = {
+  hoppou_v3: '/v1/music/recipes/audio.cpp/install',
+  tokenizer: '/v1/music/recipes/acemusic-cpp/install',
+} as const;
+
+export function AudioCppModelInstall(props: ModelInstallProps) {
+  const { target, model } = props;
+  const extra = target?.extra;
+  if (target && extra !== undefined) {
+    const validRoute = extra === 'hoppou_v3'
+      ? target.catalogue === '/v1/music/audio-cpp/models' && target.installPath === flashInstallPaths.hoppou_v3
+      : extra === 'tokenizer' && target.catalogue === '/v1/music/recipes/acemusic-cpp/profiles' &&
+        target.installPath === flashInstallPaths.tokenizer;
+    if (!validRoute || target.hissyfilter || typeof model !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(model)) return null;
+  }
+  return <ModelInstall key={extra === undefined ? undefined : `${extra}:${model}`} {...props} />;
+}
+
+function ModelInstall({ model, bytes: modelBytes, language, onInstalled, target, secondary, compact, fit, offline = false, idleMs, windowRow, canInstall = true, installDisabled = false }: ModelInstallProps) {
   const [localAttempt, setLocalAttempt] = useState<AudioInstallAttempt | null>(null);
   const shared = windowRow && 'attempt' in windowRow ? windowRow : undefined;
   const attempt = shared ? shared.attempt : localAttempt;
@@ -196,39 +217,89 @@ export function AudioCppModelInstall({ model, bytes, licenseUrl, language, onIns
   const name = target?.label ?? soulx ?? (model === 'ace_step' ? 'ACE-Step 1.5 Turbo (audio.cpp)' : model === 'yue2' ? 'YuE2 (audio.cpp)' : hotstepYue ? 'YuE2 (HOT-Step)' : hotstepAce ? 'ACE-Step 1.5 Turbo (HOT-Step)' : hotstepMinimax ? 'MiniMax Music3 (HOT-Step)' : hotstepHeart ? 'HeartMuLa 3B (HOT-Step)' : hotstep ? 'Stable Audio 3 Medium (HOT-Step)' : model === 'stable_audio' ? 'Stable Audio 3' : 'HeartMuLa');
   const [install, installing] = (installLabels[language] ?? installLabels.en).map(label => label.replace('HeartMuLa', name));
   const url = target?.catalogue ?? (hotstep ? '/v1/music/native/hotstep/profiles' : '/v1/music/audio-cpp/models');
+  const filterOnly = target?.hissyfilter === true;
+  const extra = target?.extra;
+  const managedByWindow = windowRow !== undefined;
+  const flashId = url === '/v1/music/audio-cpp/models' ? 'hoppou_v3'
+    : url === '/v1/music/recipes/acemusic-cpp/profiles' ? 'tokenizer' : undefined;
+  const addonOnly = filterOnly || extra !== undefined;
+  const validFilterRoute = url === '/v1/music/native/hotstep/profiles' &&
+    /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(model) &&
+    target?.installPath === `/v1/music/native/hotstep/${model}/install`;
+  const installRow = useCallback((profile: CatalogueModel | undefined) => {
+    if (!profile) return undefined;
+    const flash = profile.flash_extra;
+    if ((extra || (flashId && flash?.installing !== undefined)) &&
+      profile.installing !== undefined && typeof profile.installing !== 'boolean') return undefined;
+    if (flashId && flash?.installing !== undefined) {
+      if (flash.id !== flashId || typeof flash.installing !== 'boolean') return undefined;
+      // Models has only one row for both jobs; Create has a separate extra installer.
+      if (!extra && flash.installing) return managedByWindow ? { ...profile, installing: true } : undefined;
+      if (extra && !flash.installing && (!profile.ready || profile.installing)) return undefined;
+    }
+    if (!addonOnly) return profile;
+    const installing = extra && flash?.installing !== undefined ? flash.installing : profile.installing;
+    if (profile.id !== model || typeof profile.ready !== 'boolean' || (!profile.ready && installing !== true)) return undefined;
+    if (filterOnly ? !validFilterRoute : profile.flash_extra?.id !== extra) return undefined;
+    const addon = filterOnly ? profile.hissyfilter : profile.flash_extra;
+    if (typeof addon?.ready !== 'boolean' || !Number.isSafeInteger(addon.missing_bytes) || addon.missing_bytes < 0) return undefined;
+    // The shared profile can lose base readiness while the add-on downloads.
+    return { ...profile, ready: profile.ready && addon.ready, installing };
+  }, [addonOnly, extra, filterOnly, flashId, managedByWindow, model, validFilterRoute]);
   const queryKey = ['catalogue', url];
   const currentAttempt = attempt?.model === model && attempt.url === url ? attempt : undefined;
   const pending = currentAttempt?.phase === 'pending' ? currentAttempt : undefined;
   const waiting = currentAttempt !== undefined;
-  const managedByWindow = windowRow !== undefined;
   const setPendingInstalls = windowRow && 'setPendingInstalls' in windowRow ? windowRow.setPendingInstalls : undefined;
   useEffect(() => {
     if (!waiting || !setPendingInstalls) return;
     setPendingInstalls(count => count + 1);
     return () => setPendingInstalls(count => count - 1);
   }, [waiting, setPendingInstalls]);
+  const verifyWindowExtra = !!extra && !!windowRow && !!installRow(windowRow.model);
   const catalogue = useCatalogue(url, {
     // The sound-effects tool relies on its single-model status to notice installs started elsewhere.
     idleMs: waiting || url === '/v1/tools/sound-effects/model' ? 1_000 : idleMs,
-    enabled: !offline && !managedByWindow,
+    enabled: !offline && (!managedByWindow || verifyWindowExtra),
   });
   const statusRow = catalogue.data?.models.find(item => item.id === model);
-  const row = windowRow ? windowRow.model : statusRow;
+  const sourceRow = windowRow && !extra ? windowRow.model : statusRow;
+  const flashRow = flashId ? sourceRow?.flash_extra : undefined;
+  const scopedFlash = flashRow?.installing !== undefined;
+  const verifyFlash = !!extra || (!!flashRow && !managedByWindow);
+  const verified = !verifyFlash || ((!managedByWindow || verifyWindowExtra) &&
+    catalogue.isFetchedAfterMount && catalogue.isSuccess);
+  const refreshingFlash = verifyFlash && catalogue.isFetching;
+  const row = verified ? installRow(sourceRow) : undefined;
+  const pendingReadAt = addonOnly && pending ? catalogue.dataUpdatedAt : undefined;
   const updates = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
   useEffect(() => {
     if (!pending) return;
     const latest = queryClient.getQueryState<NonNullable<typeof catalogue.data>>(['catalogue', pending.url]);
     if (latest?.status !== 'success' || latest.dataUpdateCount <= pending.updates) return;
-    const confirmed = latest.data?.models.find(item => item.id === pending.model);
-    if (confirmed && (confirmed.installing || confirmed.ready || confirmed.download?.done || confirmed.download?.error ||
-      pending.cancelled || (managedByWindow && !confirmed.download))) {
+    const confirmed = installRow(latest.data?.models.find(item => item.id === pending.model));
+    const download = confirmed?.download;
+    // The immediate refresh can still describe the previous attempt. An identical
+    // failure on the next poll can share its object with that earlier download.
+    const staleRetry = addonOnly && download === dismissedDownload && latest.dataUpdateCount === pending.updates + 1;
+    const terminal = !staleRetry && (download?.done || download?.error);
+    const settled = confirmed
+      ? confirmed.installing || confirmed.ready || terminal || pending.cancelled || (!addonOnly && managedByWindow && !download)
+      : addonOnly || scopedFlash;
+    if (settled) {
+      if (addonOnly && terminal && !pending.cancelled) setDismissedDownload(undefined);
       setAttempt(current => current === pending ? null : current);
     }
-  }, [catalogue.isSuccess, managedByWindow, pending, setAttempt, statusRow, updates]);
+  }, [addonOnly, catalogue.isSuccess, dismissedDownload, installRow, managedByWindow, pending, pendingReadAt, scopedFlash, setAttempt, statusRow, updates]);
   const ready = row && row.ready && !row.installing && !waiting;
-  const busy = waiting || row?.installing;
+  const available = (!addonOnly && !flashRow) || !!row;
+  const busy = available && (waiting || row?.installing);
   const download = row?.download;
-  const canCancel = (pending && !pending.cancelled) || (row?.installing && !download?.done);
+  const showingWindowExtra = managedByWindow && !extra && flashRow?.installing === true;
+  const windowExtra = showingWindowExtra && row && row.id === model && typeof model === 'string' &&
+    /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(model) && !filterOnly ? flashId : undefined;
+  const canCancel = showingWindowExtra ? !!windowExtra && !download?.done
+    : (pending && !pending.cancelled && !scopedFlash) || (row?.installing && !download?.done);
   const progress = row?.installing && download && download.total_bytes > 0 && !download.done ? download : null;
   const percent = progress ? Math.min(100, Math.floor(100 * progress.downloaded_bytes / progress.total_bytes)) : null;
   const downloadError = !busy && download?.error && download.error !== 'cancelled' && download !== dismissedDownload
@@ -243,44 +314,55 @@ export function AudioCppModelInstall({ model, bytes, licenseUrl, language, onIns
     if (isReady && (wasReady === false || (!managedByWindow && wasReady === undefined))) installed.current();
   }, [managedByWindow, model, offline, url]);
 
-  useEffect(() => { notifyReady(ready); }, [notifyReady, ready]);
+  useEffect(() => {
+    if (verified) notifyReady(ready);
+  }, [notifyReady, ready, verified]);
 
   async function start() {
-    if (!canInstall || installDisabled || verifyingDevices.has(url) || offline || busy) return;
-    const starting: AudioInstallAttempt = { model, url, phase: 'starting' };
+    if (!canInstall || installDisabled || verifyingDevices.has(url) || offline || refreshingFlash || busy || !available) return;
+    const extraRequest = extra ? new AbortController() : undefined;
+    const starting: AudioInstallAttempt = { model, url, phase: 'starting', ...(extraRequest && { extraRequest }) };
     setAttempt(starting);
     setError(null);
     setDismissedDownload(download);
     try {
       const route = target?.installPath ?? (hotstep ? `/v1/music/native/hotstep/${hotstepYue ? 'yue2' : hotstepAce ? 'ace-step-1.5' : hotstepMinimax ? 'minimax-music3' : hotstepHeart ? 'heartmula' : 'stable-audio-3'}/install` : '/v1/music/audio-cpp/models/install');
-      const result = await fetch(apiUrl(route), {
+      const suffix = extra ? `?extra=${extra}` : filterOnly ? '?hissyfilter=true' : '';
+      const result = await fetch(apiUrl(route + suffix), {
         method: 'POST',
+        ...(extraRequest && { signal: extraRequest.signal }),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model }),
       });
       const body = await result.json().catch(() => { throw new Error(`HTTP ${result.status}`); });
+      if (extraRequest?.signal.aborted) return;
       if (!result.ok || (body?.installing !== true && body?.ready !== true)) throw new Error(body?.error || `HTTP ${result.status}`);
       const filter = { queryKey, exact: true };
       await queryClient.cancelQueries(filter);
       const updates = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-      setAttempt(current => current === starting ? { model, url, phase: 'pending', updates } : current);
+      if (extraRequest?.signal.aborted) return;
+      setAttempt(current => current === starting ? { ...starting, phase: 'pending', updates } : current);
       if (shared) await shared.refreshCatalogue();
       else await queryClient.invalidateQueries(filter);
       const state = queryClient.getQueryState<NonNullable<typeof catalogue.data>>(queryKey);
-      const latest = state?.status === 'success' ? state.data?.models.find(item => item.id === model) : undefined;
-      if (latest?.ready && !latest.installing) notifyReady(true);
+      const latest = state?.status === 'success' ? installRow(state.data?.models.find(item => item.id === model)) : undefined;
+      if (!extra && latest?.ready && !latest.installing) notifyReady(true);
     } catch (cause) {
+      if (extraRequest?.signal.aborted) return;
       if (!offlineNow.current || !(cause instanceof TypeError)) setError(failureOf('audioCppInstall', cause));
       setAttempt(current => current === starting ? null : current);
     }
   }
 
   async function cancel() {
+    if (!verified || refreshingFlash || cancelling || !canCancel) return;
     setCancelling(true);
     try {
       const needsHotstep = target ? target.catalogue === '/v1/music/native/hotstep/profiles' : hotstep;
       const route = needsHotstep ? '/v1/music/native/hotstep/install' : target?.installPath ?? '/v1/music/audio-cpp/models/install';
-      const response = await fetch(apiUrl(route), {
+      const cancelExtra = windowExtra ?? extra;
+      const cancelPath = cancelExtra ? `${flashInstallPaths[cancelExtra]}?extra=${cancelExtra}` : route;
+      const response = await fetch(apiUrl(cancelPath), {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model }),
@@ -289,10 +371,20 @@ export function AudioCppModelInstall({ model, bytes, licenseUrl, language, onIns
         const body = await response.json().catch(() => { throw new Error(`HTTP ${response.status}`); });
         throw new Error(body?.error || `HTTP ${response.status}`);
       }
+      const extraRequest = extra ? currentAttempt?.extraRequest : undefined;
+      extraRequest?.abort();
       const filter = { queryKey, exact: true };
       await queryClient.cancelQueries(filter);
-      const updates = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-      setAttempt(current => current === pending && current ? { ...current, updates, cancelled: true } : current);
+      // A scoped DELETE can miss a finished extra. Never mark the window's base attempt cancelled.
+      if (!windowExtra) {
+        const updates = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+        setAttempt(current => {
+          if (!current) return current;
+          const sameRequest = extraRequest && current.extraRequest === extraRequest;
+          if (current !== pending && !sameRequest) return current;
+          return { ...current, phase: 'pending', updates, cancelled: true };
+        });
+      }
       if (shared) await shared.refreshCatalogue();
       else await queryClient.invalidateQueries(filter);
     } catch (cause) {
@@ -302,24 +394,27 @@ export function AudioCppModelInstall({ model, bytes, licenseUrl, language, onIns
     }
   }
 
+  const catalogueError = !offline && (!managedByWindow || verifyWindowExtra) && catalogue.error && !(catalogue.error instanceof TypeError);
+  if (!busy && !(ready ? windowRow : canInstall && available) && !catalogueError && !installError) return null;
+
   const sets = nativeModelSetStrings[language as keyof typeof nativeModelSetStrings] ?? nativeModelSetStrings.en;
   const gb = (value: number) => formatGigabytes(value, language);
+  const bytes = extra && row?.flash_extra ? row.flash_extra.missing_bytes : modelBytes;
   return <div className={`space-y-1 text-xs ${offline ? '[&_.animate-spin]:animate-none [&_.animate-pulse]:animate-none [&_[role=progressbar]>div]:transition-none' : ''}`}>
     {ready ? windowRow && <span className="font-semibold text-emerald-700 dark:text-emerald-300">{windowRow.downloadedLabel}</span> : busy ? (
       <WorkProgress label={`${installing}${progress ? ` · ${sets.of(gb(progress.downloaded_bytes), gb(progress.total_bytes))}` : ''}`} percent={percent} />
-    ) : canInstall && (
+    ) : canInstall && available && (
       secondary
-        ? <SecondaryButton disabled={offline || installDisabled} onClick={() => void start()} aria-label={bytes > 0 ? sets.download(name, gb(bytes)) : install}>
+        ? <SecondaryButton disabled={offline || installDisabled || refreshingFlash} onClick={() => void start()} aria-label={bytes > 0 ? sets.download(name, gb(bytes)) : install}>
           <Download size={13} aria-hidden />{bytes > 0 ? (compact ? sets.downloadSize(gb(bytes)) : sets.download(name, gb(bytes))) : install}</SecondaryButton>
-        : <PrimaryButton className={fit ? '' : 'w-full'} disabled={offline || installDisabled} onClick={() => void start()}><Download size={14} aria-hidden />{bytes > 0 ? sets.download(name, gb(bytes)) : install}</PrimaryButton>
+        : <PrimaryButton className={fit ? '' : 'w-full'} disabled={offline || installDisabled || refreshingFlash} onClick={() => void start()}><Download size={14} aria-hidden />{bytes > 0 ? sets.download(name, gb(bytes)) : install}</PrimaryButton>
     )}
-    {busy && canCancel && <CancelWorkButton className="mt-2" label={t('cancelDownload')} showLabel disabled={offline || cancelling}
+    {busy && canCancel && <CancelWorkButton className="mt-2" label={t('cancelDownload')} showLabel disabled={offline || cancelling || refreshingFlash}
       onClick={() => void cancel()} />}
-    {!offline && !managedByWindow && catalogue.error && !(catalogue.error instanceof TypeError) && <FailureNote compact failure={failureOf('audioCppModels', catalogue.error)} />}
+    {catalogueError && <FailureNote compact failure={failureOf('audioCppModels', catalogue.error)} />}
     {installError && <FailureNote compact failure={installError} onClose={() => {
       if (error) setError(null);
       else setDismissedDownload(download);
     }} />}
-    {licenseUrl && <a href={licenseUrl} target="_blank" rel="noreferrer" className="block underline">{(nativeMusicSourceStrings[language as keyof typeof nativeMusicSourceStrings] ?? nativeMusicSourceStrings.en).modelLicense}</a>}
   </div>;
 }

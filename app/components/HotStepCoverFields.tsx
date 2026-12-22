@@ -1,10 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { FailureNote, failureOf, type Failure } from './kit/ErrorNote';
-import type { Song } from '../types';
 import { useI18n } from '../context/I18nContext';
 import { transcribe } from '../services/transcription';
-import { SoundSource } from './kit/SoundSource';
-import { LibrarySongPicker, useFinishedSongs } from './LibrarySongPicker';
+import { SoundSource, type SoundPick } from './kit/SoundSource';
 import { FieldLabel } from './kit/FieldLabel';
 
 export type HotStepCoverDraft = { original: string; abc: string };
@@ -18,6 +16,7 @@ const labels = {
   pt: { original: 'Canção original', choose: 'Escolha na biblioteca', transcribe: 'Transcrever melodia e acordes', listening: 'Transcrevendo…', score: 'Partitura do cover (ABC)', install: 'Instalar HOT-Step e os pesos de cover', installing: 'Instalando o HOT-Step…', error: 'A instalação do HOT-Step está incompleta.', license: 'Termos de uso não comercial do modelo e das saídas' },
   hu: { original: 'Eredeti dal', choose: 'Válassz a könyvtárból', transcribe: 'Dallam és akkordok lejegyzése', listening: 'Lejegyzés…', score: 'Feldolgozás kottája (ABC)', install: 'HOT-Step és a feldolgozási súlyok telepítése', installing: 'HOT-Step telepítése…', error: 'A HOT-Step telepítése hiányos.', license: 'A modell és a kimenetek nem kereskedelmi felhasználási feltételei' },
   de: { original: 'Originalsong', choose: 'Aus der Bibliothek wählen', transcribe: 'Melodie und Akkorde heraushören', listening: 'Wird transkribiert …', score: 'Cover-Partitur (ABC)', install: 'HOT-Step und Cover-Gewichte installieren', installing: 'HOT-Step wird installiert …', error: 'Die Installation von HOT-Step ist unvollständig.', license: 'Nicht-kommerzielle Bedingungen für Modell und Ergebnisse' },
+  sl: { original: 'Izvirna pesem', choose: 'Izberite iz knjižnice', transcribe: 'Prepiši melodijo in akorde po posluhu', listening: 'Prepisujem …', score: 'Notni zapis priredbe (ABC)', install: 'Namesti HOT-Step in uteži za priredbe', installing: 'Nameščam HOT-Step …', error: 'Namestitev HOT-Step ni popolna.', license: 'Nekomercialni pogoji za model in rezultate' },
   it: { original: 'Brano originale', choose: 'Scegli dalla libreria', transcribe: 'Ascolta melodia e accordi', listening: 'Trascrizione…', score: 'Partitura della cover (ABC)', install: 'Installa HOT-Step e i pesi per le cover', installing: 'Installazione di HOT-Step…', error: 'L’installazione di HOT-Step è incompleta.', license: 'Termini non commerciali per modello e risultati' },
 };
 
@@ -27,20 +26,23 @@ export function HotStepCoverFields({ draft, onChange, ready, refresh, controlCla
 }) {
   const { language } = useI18n();
   const text = labels[language];
-  const { songs: tracks } = useFinishedSongs();
+  const [localPick, setLocalPick] = useState<SoundPick | null>(null);
+  useEffect(() => {
+    if (localPick && localPick.songId !== draft.original) setLocalPick(null);
+  }, [localPick, draft.original]);
   const active = useRef<AbortController | null>(null);
   const [listening, setListening] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<Failure | null>(null);
   useEffect(() => () => active.current?.abort(), [draft.original]);
 
-  const choose = (original: string) => {
+  const choose = (pick: SoundPick | null) => {
     active.current?.abort();
     setListening(false);
     setError(null);
-    const track = tracks.find(song => song.id === original);
-    const savedAbc = (track?.generationParams as Song['generationParams'] & { abc?: string } | undefined)?.abc;
-    onChange({ original, abc: typeof savedAbc === 'string' ? savedAbc : '' });
+    setLocalPick(pick?.origin === 'library' ? null : pick);
+    const savedAbc = pick?.song?.generationParams?.abc;
+    onChange({ original: pick?.songId ?? '', abc: typeof savedAbc === 'string' ? savedAbc : '' });
   };
   const hear = async () => {
     const run = new AbortController();
@@ -82,7 +84,8 @@ export function HotStepCoverFields({ draft, onChange, ready, refresh, controlCla
 
   return <div className="space-y-2">
     <SoundSource place="hotstep-cover" label={text.original} showLabel={false}
-      value={draft.original ? { songId: draft.original, title: '', origin: 'library' } : null} onChange={pick => choose(pick?.songId ?? '')} />
+      value={localPick?.songId === draft.original ? localPick
+        : draft.original ? { songId: draft.original, title: '', origin: 'library' } : null} onChange={choose} />
     <button type="button" disabled={!draft.original || listening} className="text-xs underline disabled:opacity-50"
       onClick={() => void hear()}>{listening ? text.listening : text.transcribe}</button>
     <label className="grid">
@@ -93,7 +96,5 @@ export function HotStepCoverFields({ draft, onChange, ready, refresh, controlCla
     {!ready && <button type="button" disabled={installing} className="block text-xs underline disabled:opacity-50"
       onClick={() => void install()}>{installing ? text.installing : text.install}</button>}
     {error && <FailureNote failure={error} onClose={() => setError(null)} />}
-    <a className="text-xs underline" target="_blank" rel="noreferrer"
-      href="https://github.com/HeartMuLa/MuLaCover/blob/e27fa7fa0da7c9817879cc6210cc5693f9327946/MODEL_LICENSE">{text.license}</a>
   </div>;
 }

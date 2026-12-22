@@ -5,10 +5,11 @@ import { fetchTraining } from '../services/training';
 import { SecondaryButton } from './kit/Buttons';
 import Combobox from './kit/Combobox';
 import { useI18n } from '../context/I18nContext';
-import { offlineAdapterHint, recipeText } from '../i18n/musicRecipes';
+import { offlineAdapterHint, offlineHissHint, recipeText } from '../i18n/musicRecipes';
 import { musicSourceStrings, nativeMusicSourceStrings } from '../i18n/musicSource';
 import { nativeModelSetStrings } from '../i18n/nativeModelSet';
-import { activeRecipeFields, fieldLabel, parameterOptions, recipeDefault, recipeFieldChange, recipeValue, recipeVariantAvailable, type MusicRecipe, type RecipeField, type RecipeParameters, type RecipeRoute } from '../services/musicRecipes';
+import { activeRecipeFields, fieldLabel, flashPluginField, hissReductionUnavailable, parameterOptions, recipeDefault, recipeFieldChange, recipeValue, recipeVariantAvailable, type MusicRecipe, type RecipeField, type RecipeParameters, type RecipeRoute } from '../services/musicRecipes';
+import flashPlugins from '../services/hotFlashPlugins.json';
 import { Disclosure } from './kit/Disclosure';
 import { CatalogSegments } from './kit/Catalog';
 import { Select } from './kit/Select';
@@ -16,18 +17,28 @@ import { Switch } from './kit/Switch';
 import { FieldLabel } from './kit/FieldLabel';
 import { SliderField } from './kit/SliderField';
 import { recipeFieldHint } from '../i18n/recipeFieldHints';
+import { durationLabels } from './FlashDuration';
+
+const pluginText = {
+  en: { native: 'Native', replaces: 'This solver replaces the main sampler.' },
+  ru: { native: 'Штатный', replaces: 'Этот алгоритм заменяет основной сэмплер.' },
+  zh: { native: '原生', replaces: '此求解器将替代主采样器。' },
+  ja: { native: '標準', replaces: 'メインサンプラーの代わりにこのソルバーを使用します。' },
+  ko: { native: '기본', replaces: '이 솔버가 주 샘플러를 대체합니다.' },
+  pt: { native: 'Nativo', replaces: 'Este algoritmo substitui o amostrador principal.' },
+  hu: { native: 'Beépített', replaces: 'Ez az algoritmus váltja fel a fő mintavételezőt.' },
+  de: { native: 'Standard', replaces: 'Dieser Solver ersetzt den Hauptsampler.' },
+  sl: { native: 'Vgrajeni', replaces: 'Ta algoritem nadomesti glavni vzorčevalnik.' },
+  it: { native: 'Nativo', replaces: 'Questo solver sostituisce il sampler principale.' },
+};
 
 export function RecipeAttribution({ recipe }: { recipe: MusicRecipe }) {
-  const { language } = useI18n();
   const credit = recipe.attribution;
   if (!credit) return null;
   return <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-600 dark:text-zinc-300">
     {/^https:\/\//i.test(credit.url)
       ? <a className="underline" href={credit.url} target="_blank" rel="noreferrer">{credit.name}</a>
       : credit.name}
-    {/^https:\/\//i.test(credit.license) && <a className="underline" href={credit.license} target="_blank" rel="noreferrer">
-      {nativeMusicSourceStrings[language].modelLicense}
-    </a>}
   </div>;
 }
 
@@ -58,7 +69,22 @@ export function RecipePicker({ routes, route, selected, onSelect, control }: {
   return <>
     {routes.length > 1 && <div className="space-y-1.5">
       <p className="text-xs text-zinc-500 dark:text-zinc-400">{engine}</p>
-      <CatalogSegments<string> fill label={engine} value={route.key} options={routes.map(r => ({ value: r.key, label: r.label }))}
+      <CatalogSegments<string> fill label={engine} value={route.key} options={routes.map(r => {
+        if (r.profiles[0].recipe.family !== 'ace_music') return { value: r.key, label: r.label };
+        const available = r.profiles.filter(recipeVariantAvailable);
+        const isKing = (id: string) => r.engine === 'hotstep' && id.startsWith('hotstep-flash-king-');
+        const details = new Set(available.map(({ id, recipe }) => isKing(id)
+          ? recipe.variant.replace(/^King (Balance|Diverse) · /, '') : recipe.variant));
+        const capabilities = r.key === route.key && isKing(selected)
+          ? available.filter(profile => profile.id === selected) : available;
+        if (capabilities.some(profile => profile.recipe.adapters)) details.add('LoRA');
+        if (capabilities.some(profile => profile.recipe.abc)) details.add('ABC');
+        return {
+          value: r.key,
+          label: r.engine === 'hotstep' ? 'HOT-Step-CPP' : r.label,
+          detail: [...details].join(' · '),
+        };
+      })}
         onChange={key => { const next = routes.find(r => r.key === key); if (next) onSelect(next); }} />
     </div>}
     <label className="block space-y-1 text-xs">
@@ -113,21 +139,39 @@ function AvailableTrainer({ id }: { id: string }) {
   return name ? <p className="col-span-2 text-xs">{t('training')} · {name}</p> : null;
 }
 
-export function MusicRecipeControls({ recipe, draft, adapters, adapterSlots, invalid, onChange, control, directory, onRefresh }: {
+export function MusicRecipeControls({ recipe, draft, adapters, adapterSlots, invalid, onChange, control, directory, onRefresh, separateDuration }: {
+  separateDuration?: boolean;
   recipe: MusicRecipe; draft: RecipeParameters; adapters: string[]; adapterSlots?: Record<string, 'lm' | 'dit'>; invalid: RecipeField[];
   onChange: (parameters: RecipeParameters) => void; control: string; directory?: string; onRefresh: () => void;
 }) {
   const { language, t } = useI18n();
   const adapter = draft.adapter ?? recipe.fields.find(field => field.key === 'adapter')?.default;
-  const optionText = (key: string, value: string) => {
+  const hideAdapterPlan = recipe.family === 'ace_music' && recipe.adapter_runtime === 'flash-server'
+    && (typeof adapter !== 'string' || adapterSlots?.[adapter] !== 'lm');
+  const optionText = (field: RecipeField, value: string) => {
+    const { key } = field;
+    if (flashPluginField(recipe, field) && (key === 'flash_solver' || key === 'flash_scheduler')) {
+      if (value === 'native') return pluginText[language].native;
+      const plugins = key === 'flash_solver' ? flashPlugins.solvers : flashPlugins.schedulers;
+      return plugins.find(plugin => plugin.name === value)?.display ?? value;
+    }
+    if (key === 'sampler_mode') {
+      if (value === 'midpoint') return 'Midpoint (Mid)';
+      if (value === 'ab3') return 'AB3';
+      if (value === 'euler') return 'Euler';
+      return value;
+    }
     if (key === 'adapter') {
       if (!value) return recipeText[language].noAdapter;
       const slot = adapterSlots?.[value];
       return slot === 'lm' || slot === 'dit' ? value + ' · ' + recipeText[language].adapterSlot[slot] : value;
     }
+    if (recipe.family === 'ace_music' && key === 'duration_mode' && (value === 'target' || value === 'limit')) {
+      return durationLabels[language][value];
+    }
     if (key === 'low_vram' && (value === 'on' || value === 'off')) {
       const modes = { en: ['On', 'Off'], ru: ['Вкл.', 'Выкл.'], zh: ['开启', '关闭'], ja: ['オン', 'オフ'],
-        ko: ['켜기', '끄기'], pt: ['Ativado', 'Desativado'], hu: ['Be', 'Ki'], de: ['Ein', 'Aus'], it: ['Attivo', 'Disattivo'] };
+        ko: ['켜기', '끄기'], pt: ['Ativado', 'Desativado'], hu: ['Be', 'Ki'], de: ['Ein', 'Aus'], sl: ['Vklopljeno', 'Izklopljeno'], it: ['Attivo', 'Disattivo'] };
       return modes[language][value === 'on' ? 0 : 1];
     }
     if (value === 'auto') return t('auto');
@@ -136,7 +180,9 @@ export function MusicRecipeControls({ recipe, draft, adapters, adapterSlots, inv
     }
     return value;
   };
-  const fields = activeRecipeFields(recipe, draft);
+  const fields = activeRecipeFields(recipe, draft).filter(field =>
+    !(hideAdapterPlan && field.key === 'adapter_plan')
+    && (!separateDuration || (field.key !== 'auto_duration' && field.key !== 'duration_mode')));
   const renderField = (field: RecipeField) => {
       const { key, type } = field;
       if ((key === 'adapter' || key === 'adapter_scale') && (!recipe.adapters || (!adapters.length && !adapter))) return null;
@@ -169,21 +215,26 @@ export function MusicRecipeControls({ recipe, draft, adapters, adapterSlots, inv
         {choice ? <Select<string> label={label} inputClassName={control} value={String(value)}
           options={[
             ...(!options.includes(String(value)) ? [{ value: String(value), label: String(value), disabled: true }] : []),
-            ...options.map(next => ({ value: next, label: optionText(key, next) })),
+            ...options.map(next => ({ value: next, label: optionText(field, next) })),
           ]}
           onChange={next => set(next)} />
           : <input aria-label={label} type={type === 'text' ? 'text' : 'number'} className={control}
               aria-invalid={invalid.includes(field) || undefined} value={String(value)}
               min={field.min} max={field.max} step={field.step ?? (type === 'integer' ? 1 : 'any')}
               placeholder={String(fallback)} onChange={event => set(event.target.value)} />}
+        {key === 'flash_solver' && flashPluginField(recipe, field) && value !== 'native'
+          && <span className="block text-zinc-600 dark:text-zinc-300">{pluginText[language].replaces}</span>}
       </label>;
   };
   return <div className="mb-3 grid grid-cols-2 items-end gap-3">
     {Boolean(recipe.presets?.length) && <div className="col-span-2 flex flex-wrap items-center gap-2" role="group"
       aria-label={recipeText[language].presets}>
-      {recipe.presets?.map((preset, index) => <SecondaryButton key={index} onClick={() => onChange(preset.parameters)}>
-        {preset.label[language] || preset.label.en}
-      </SecondaryButton>)}
+      {recipe.presets?.map((preset, index) => {
+        const label = preset.label[language] || preset.label.en;
+        return <SecondaryButton key={index} onClick={() => onChange(preset.parameters)}>
+          {recipe.family === 'ace_music' ? label.replace(/^Serveurperso · /, 'acemusic.cpp · ') : label}
+        </SecondaryButton>;
+      })}
     </div>}
     {fields.filter(field => !field.group).map(renderField)}
     {[...new Set(fields.map(field => field.group))].map(group => {
@@ -197,6 +248,7 @@ export function MusicRecipeControls({ recipe, draft, adapters, adapterSlots, inv
     })}
     {(recipe.adapters || Boolean(recipe.hf_queries?.length)) && <div className="col-span-2 space-y-2 text-xs text-zinc-600 dark:text-zinc-300">
       {recipe.adapter_runtime === 'flash-corpus' && !adapters.length && <p>{offlineAdapterHint[language]}</p>}
+      {hissReductionUnavailable(recipe, draft) && <p>{offlineHissHint[language]}</p>}
       {recipe.adapters && directory && <p>{recipeText[language].adapterFolder} <code className="block select-text break-all">
         {directory.replace(/[\\/]+$/, '')}{directory.includes('\\') ? '\\' : '/'}adapters
       </code></p>}

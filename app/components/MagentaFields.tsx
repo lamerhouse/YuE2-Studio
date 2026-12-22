@@ -24,6 +24,7 @@ const labels = {
   pt: ['Referência de estilo', 'Usar descrição de estilo', 'Referência indisponível', 'Usar o estilo da faixa selecionada.'],
   hu: ['Stílusreferencia', 'Stílusleírás használata', 'A referencia nem érhető el', 'A kiválasztott sáv stílusának használata.'],
   de: ['Stilreferenz', 'Textstil verwenden', 'Referenz nicht verfügbar', 'Den gewählten Track als musikalischen Stil verwenden.'],
+  sl: ['Referenca sloga', 'Uporabi slog besedila', 'Referenca ni na voljo', 'Izbrani posnetek uporabi kot glasbeni slog.'],
   it: ['Riferimento di stile', 'Usa lo stile testuale', 'Riferimento non disponibile', 'Usa la traccia selezionata come stile musicale.'],
 };
 

@@ -15,7 +15,7 @@ const assets = {
 
 type AssetTitle = typeof assets[keyof typeof assets];
 
-const labels: Record<Language, Record<AssetTitle, string>> = {
+const labels: Record<Language | 'sl', Record<AssetTitle, string>> = {
   en: {
     trainer: 'Trainer',
     captioner: 'Captioner',
@@ -112,6 +112,18 @@ const labels: Record<Language, Record<AssetTitle, string>> = {
     tempo: 'Beat This! (Tempo)',
     separator: 'HT-Demucs, 6 Stems',
   },
+  sl: {
+    trainer: 'Trener',
+    captioner: 'Opisovalnik glasbe',
+    base: 'Osnova YuE2 za treniranje (INT8 ConvRot)',
+    vae: 'YuE2-VAE s kodirnikom',
+    tokenizer: 'Semantični tokenizator',
+    score: 'Prepis notnega zapisa SheetSage2',
+    aligner: 'MMS Forced Aligner (časi besedila)',
+    moss: 'Zvočni kodirnik MOSS-Music (F16)',
+    tempo: 'Beat This! (tempo)',
+    separator: 'HT-Demucs, 6 stez',
+  },
   it: {
     trainer: 'Trainer',
     captioner: 'Generatore di descrizioni',
@@ -127,7 +139,7 @@ const labels: Record<Language, Record<AssetTitle, string>> = {
 };
 
 /** The name a person reads for a training component; the service's label for one the window does not know. */
-export function trainingAssetLabel(language: Language, file: { id: string; label: string }): string {
+export function trainingAssetLabel(language: Language | 'sl', file: { id: string; label: string }): string {
   if (!Object.hasOwn(assets, file.id)) return file.label;
   return labels[language][assets[file.id as keyof typeof assets]];
 }

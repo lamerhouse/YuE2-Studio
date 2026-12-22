@@ -1,5 +1,6 @@
 import type { TranslationKey } from './translations';
 import { rebackStrings } from './reback';
+import { deformerStemStrings } from './deformerStems';
 
 export const de = {
   create: "Erstellen",
@@ -1988,7 +1989,7 @@ export const de = {
   scorePitchOnly: "Nur Tonhöhen ändern",
   scorePitchRejected: "Es ist nicht sicher, dass nur die Tonhöhen geändert wurden. Die Partitur bleibt unverändert.",
   scoreEditApply: "Übernehmen",
-  maxDurationHintYue: "Eine Obergrenze, kein Ziel: Das Modell beendet den Song, wenn der Song zu Ende ist.",
+  maxDurationHintYue: "An dieser Stelle stoppt die Musik, auch wenn der Song noch nicht zu Ende ist. Schalte „Auto“ ein, damit das Modell das Ende bestimmt.",
   maxDurationAuto: "Auto: so lang wie der Song",
   maxDurationAutoHint: "Es wird keine Obergrenze gesendet: Das Modell plant den Song und beendet ihn, wo sein Plan endet, im Rahmen des gesamten Budgets der Engine. Schalte „Auto“ aus, um eine Obergrenze von Hand festzulegen.",
   maxDurationScoreWarning: "Diese Partitur dauert in ihrem notierten Tempo etwa {score}. Die gewählte Grenze kann das Ende abschneiden.",
@@ -2414,6 +2415,11 @@ export const de = {
   trainingHint_planner_lr_scale: "Anteil der Rate für die Hälfte, die die Komposition schreibt; niedriger verhindert, dass sie die Songs auswendig lernt.",
   trainingField_lyric_timing: "Songtext-Timing",
   trainingField_cursor_weight: "Timing-Gewicht",
+  trainingField_low_vram: "Videospeicher sparen",
+  trainingHint_low_vram: "Ein Teil der Trainingsdaten wird im Arbeitsspeicher abgelegt. Das Training kann länger dauern.",
+  trainingField_ar_crop_frames: "Planerfenster (Frames)",
+  trainingHint_ar_crop_frames: "Der Planer lernt anhand der ersten N Frames des Songs. Bei 0 nutzt er den ganzen Song.",
+  trainingPlannerTimingConflict: "Um das Fenster festzulegen, schalte das Songtext-Timing aus oder setze das Timing-Gewicht auf 0.",
   trainingHint_lyric_timing: "Bringt bei, wo jede Zeile gesungen wird, ausgerichtet am getrennten Gesang.",
   trainingResetRecipe: "Zurück zum HOT-Step-Rezept",
   trainingField_steps: "Schrittgrenze",
@@ -2554,6 +2560,7 @@ export const de = {
   songCount_one: "{count} Song",
   songCount_few: "{count} Songs",
   songCount_many: "{count} Songs",
+  songCount_two: "{count} Songs",
   songCount_other: "{count} Songs",
   trainingStepResult: "Ergebnis",
   trainingStepSongs: "Songs",
@@ -2627,6 +2634,7 @@ export const de = {
   scoreBars_one: "{count} Takt",
   scoreBars_few: "{count} Takte",
   scoreBars_many: "{count} Takte",
+  scoreBars_two: "{count} Takte",
   scoreBars_other: "{count} Takte",
   midiInTitle: "MIDI laden",
   midiInHint: "Eine .mid-, .midi-, .kar- oder .rmi-Datei. Die Stimme kommt aus einer Spur, die Instrumentallinie aus einer anderen; Akkorde aus einer Spur namens „Chords“ oder aus dem Rest erraten.",
@@ -2677,6 +2685,7 @@ export const de = {
   midiInOctaves_one: "eine Oktave",
   midiInOctaves_few: "{count} Oktaven",
   midiInOctaves_many: "{count} Oktaven",
+  midiInOctaves_two: "{count} Oktaven",
   midiInOctaves_other: "{count} Oktaven",
   midiInUse: "Als Partitur verwenden",
   midiInUseHint: "Die Partitur kommt ins Formular, und das Cover wird danach gesungen.",
@@ -2885,7 +2894,7 @@ export const de = {
   acePlanStrengthHint: "Anteil der Schritte, in denen das Rendering dem Plan des Sprachmodells folgt. Danach gelten nur noch Stilbeschreibung und Songtext. Ein niedrigerer Wert lässt dem DiT und einer LoRA mehr Spielraum.",
   aceLyricsFromAssistant: "Schreib den Songtext, lass ihn vom Assistenten schreiben (Zauberstab auf der Songtext-Karte) oder wechsle zu Instrumentalmusik.",
   aceVariantGroup_community: "Community-Fine-Tunes",
-  "aceVariantHint_xl-turbo-regrind": "XL Turbo, nachtrainiert gegen das harmonische Brummen, das sich nach einer Minute aufbaut (mdmachine). 8 Schritte. CC BY-NC-SA: nicht zur kommerziellen Nutzung.",
+  "aceVariantHint_xl-turbo-regrind": "XL Turbo, nachtrainiert gegen das harmonische Brummen, das sich nach einer Minute aufbaut (mdmachine). 8 Schritte.",
   aceDownloadAndUse: "Herunterladen und verwenden",
   aceMxfp4Hint: "MXFP4 braucht halb so viel DiT-Speicher wie Q8_0. Eine RTX 50 berechnet es direkt auf ihren Tensor-Kernen.",
   aceModelDownloading: "Das Modell wird heruntergeladen. Danach steht es dem Studio zur Verfügung.",
@@ -3165,6 +3174,7 @@ export const de = {
   tracksReady_one: "{count} Track bereit",
   tracksReady_few: "{count} Tracks bereit",
   tracksReady_many: "{count} Tracks bereit",
+  tracksReady_two: "{count} Tracks bereit",
   tracksReady_other: "{count} Tracks bereit",
   legacyLibraryWhat: "Was soll kopiert werden?",
   legacyLibraryEverything: "alles",
@@ -3361,4 +3371,5 @@ export const de = {
   describeByEarNotInstalled: 'MOSS-Music ist nicht installiert. Installiere zuerst die automatische Beschreibung auf der Trainingsseite.',
   describeByEarWorking: 'Aufnahme wird analysiert und Stil beschrieben… {seconds} s vergangen (MOSS kann länger als die Texterkennung brauchen).',
   ...rebackStrings.de,
+  ...deformerStemStrings('de'),
 } satisfies Record<TranslationKey, string>;

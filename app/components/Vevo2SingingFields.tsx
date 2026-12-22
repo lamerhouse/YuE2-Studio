@@ -19,6 +19,7 @@ const lengthAdvice = {
   pt: 'Comece com um trecho curto. O Vevo2 gera passo a passo e uma música inteira pode levar horas.',
   hu: 'Először próbálj ki egy rövid részletet. A Vevo2 lépésenként generál, így egy teljes dal órákig is eltarthat.',
   de: 'Teste zuerst einen kurzen Ausschnitt. Vevo2 erzeugt die Musik schrittweise. Ein ganzer Song kann Stunden dauern.',
+  sl: 'Najprej preizkusite kratek izsek. Vevo2 glasbo ustvarja postopoma. Cela pesem lahko traja več ur.',
   it: 'Prova prima con un breve estratto. Vevo2 genera passo dopo passo, quindi un brano intero può richiedere ore.',
 };
 
@@ -31,6 +32,7 @@ export const vevo2SingingStrings = {
   pt: { voice: 'Referência de voz', melody: 'Referência de melodia (opcional)', choose: 'Escolha na biblioteca', none: 'Sem referência de melodia', empty: 'Importe uma gravação de voz para a biblioteca.', required: 'Digite o texto para cantar e selecione uma referência de voz.' },
   hu: { voice: 'Hangreferencia', melody: 'Dallamreferencia (választható)', choose: 'Válassz a könyvtárból', none: 'Nincs dallamreferencia', empty: 'Importálj egy hangfelvételt a könyvtárba.', required: 'Írd be az eléneklendő szöveget, és válassz hangreferenciát.' },
   de: { voice: 'Stimmreferenz', melody: 'Melodiereferenz (optional)', choose: 'Aus der Bibliothek wählen', none: 'Keine Melodiereferenz', empty: 'Importiere eine Gesangsaufnahme in die Bibliothek.', required: 'Gib einen zu singenden Text ein und wähle eine Stimmreferenz.' },
+  sl: { voice: 'Referenca glasu', melody: 'Referenca melodije (neobvezno)', choose: 'Izberite iz knjižnice', none: 'Brez reference melodije', empty: 'V knjižnico uvozite posnetek vokala.', required: 'Vnesite besedilo za petje in izberite referenco glasu.' },
   it: { voice: 'Riferimento vocale', melody: 'Riferimento melodico (facoltativo)', choose: 'Scegli dalla libreria', none: 'Nessun riferimento melodico', empty: 'Importa una registrazione vocale nella libreria.', required: 'Inserisci il testo da cantare e scegli un riferimento vocale.' },
 };
 
@@ -43,10 +45,11 @@ const modelStrings = {
   pt: { folder: 'Pasta dos pesos', set: 'Escolher pasta', reset: 'Usar a pasta do Studio', terms: 'Termos do modelo original', have: 'Já tem os pesos?', failure: 'Não foi possível salvar a pasta do Vevo2.' },
   hu: { folder: 'Súlyok mappája', set: 'Mappa kiválasztása', reset: 'A stúdió mappájának használata', terms: 'Az eredeti modell feltételei', have: 'Már megvannak a súlyok?', failure: 'Nem sikerült menteni a Vevo2 mappáját.' },
   de: { folder: 'Gewichtsordner', set: 'Ordner wählen', reset: 'Studio-Ordner verwenden', terms: 'Bedingungen des Originalmodells', have: 'Hast du die Gewichte schon?', failure: 'Der Vevo2-Ordner konnte nicht gespeichert werden.' },
+  sl: { folder: 'Mapa uteži', set: 'Izberite mapo', reset: 'Uporabi mapo studia', terms: 'Pogoji izvirnega modela', have: 'Ali uteži že imate?', failure: 'Mape Vevo2 ni bilo mogoče shraniti.' },
   it: { folder: 'Cartella dei pesi', set: 'Scegli cartella', reset: 'Usa la cartella dello Studio', terms: 'Termini del modello originale', have: 'Hai già i pesi?', failure: 'Impossibile salvare la cartella di Vevo2.' },
 };
 
-export function Vevo2ModelDirectory({ directory, licenseUrl, onChanged }: {
+export function Vevo2ModelDirectory({ directory, onChanged }: {
   directory: string;
   licenseUrl?: string;
   onChanged: () => void;
@@ -78,7 +81,6 @@ export function Vevo2ModelDirectory({ directory, licenseUrl, onChanged }: {
 
   return (
     <>
-    {licenseUrl && <a href={licenseUrl} target="_blank" rel="noreferrer" className="block text-xs underline">{strings.terms}</a>}
     {directory ? <div className="grid gap-1 text-xs">
       <FieldLabel>{strings.folder}</FieldLabel>
       <p className="break-all font-mono text-zinc-700 dark:text-zinc-200">{directory}</p>

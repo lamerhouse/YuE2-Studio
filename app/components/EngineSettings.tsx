@@ -116,21 +116,22 @@ const DEFAULTS: EngineOptions = {
 };
 
 interface GpuInventory {
-  cards: { index: number; uuid: string; name: string; memory_gb: number }[] | null;
+  cards: { index: number; uuid: string; name: string; memory_gb: number; pci?: string }[] | null;
   chosen_uuid?: string | null;
   chosen_missing?: string | null;
 }
 
 const gpuText = {
-  de: { next: 'Die neue Grafikkarte gilt ab dem nächsten Start', reselect: 'Wähle deine Grafikkarte erneut', running: 'Läuft auf', save: 'Speichern' },
-  en: { next: 'The new card applies from the next start', reselect: 'Choose your graphics card again', running: 'Running on', save: 'Save' },
-  ru: { next: 'Новая карта — со следующего запуска', reselect: 'Выберите карту заново', running: 'Работает на карте', save: 'Сохранить' },
-  zh: { next: '新显卡将在下次启动时启用', reselect: '请重新选择显卡', running: '运行设备', save: '保存' },
-  ja: { next: '新しい GPU は次回の起動から適用されます', reselect: 'GPU を選び直してください', running: '使用中の GPU', save: '保存' },
-  ko: { next: '새 그래픽 카드는 다음 시작부터 적용됩니다', reselect: '그래픽 카드를 다시 선택하세요', running: '사용 중인 GPU', save: '저장' },
-  pt: { next: 'A nova placa será usada na próxima inicialização', reselect: 'Escolha a placa de vídeo novamente', running: 'Em execução na placa', save: 'Salvar' },
-  hu: { next: 'Az új kártya a következő indításkor lép életbe', reselect: 'Válassz újra videokártyát', running: 'Futtatás ezen a kártyán', save: 'Mentés' },
-  it: { next: 'La nuova scheda si applica dal prossimo avvio', reselect: 'Scegli di nuovo la scheda grafica', running: 'In esecuzione su', save: 'Salva' },
+  de: { next: 'Die neue Grafikkarte gilt ab dem nächsten Start', reselect: 'Wähle deine Grafikkarte erneut', running: 'Läuft auf', save: 'Speichern', hipAuto: 'Die größte AMD-Karte mit HIP-Paket' },
+  en: { next: 'The new card applies from the next start', reselect: 'Choose your graphics card again', running: 'Running on', save: 'Save', hipAuto: 'The largest AMD card with a HIP package' },
+  sl: { next: 'Nova grafična kartica velja od naslednjega zagona', reselect: 'Znova izberite grafično kartico', running: 'Teče na', save: 'Shrani', hipAuto: 'Kartica AMD z največ pomnilnika, za katero je na voljo paket HIP' },
+  ru: { next: 'Новая карта — со следующего запуска', reselect: 'Выберите карту заново', running: 'Работает на карте', save: 'Сохранить', hipAuto: 'Самая большая карта AMD с пакетом HIP' },
+  zh: { next: '新显卡将在下次启动时启用', reselect: '请重新选择显卡', running: '运行设备', save: '保存', hipAuto: '显存最大且有 HIP 组件的 AMD 显卡' },
+  ja: { next: '新しい GPU は次回の起動から適用されます', reselect: 'GPU を選び直してください', running: '使用中の GPU', save: '保存', hipAuto: 'HIP パッケージがある最大の AMD GPU' },
+  ko: { next: '새 그래픽 카드는 다음 시작부터 적용됩니다', reselect: '그래픽 카드를 다시 선택하세요', running: '사용 중인 GPU', save: '저장', hipAuto: 'HIP 패키지가 있는 가장 큰 AMD 카드' },
+  pt: { next: 'A nova placa será usada na próxima inicialização', reselect: 'Escolha a placa de vídeo novamente', running: 'Em execução na placa', save: 'Salvar', hipAuto: 'A maior placa AMD com pacote HIP' },
+  hu: { next: 'Az új kártya a következő indításkor lép életbe', reselect: 'Válassz újra videokártyát', running: 'Futtatás ezen a kártyán', save: 'Mentés', hipAuto: 'A legnagyobb AMD-kártya HIP-csomaggal' },
+  it: { next: 'La nuova scheda si applica dal prossimo avvio', reselect: 'Scegli di nuovo la scheda grafica', running: 'In esecuzione su', save: 'Salva', hipAuto: 'La scheda AMD più grande con pacchetto HIP' },
 };
 
 type NumberKey = 'max_batch' | 'max_seq' | 'vae_core' | 'vae_halo' | 'chunk_overlap_seconds';
@@ -216,7 +217,7 @@ export const EngineSettings: React.FC = () => {
     }
   };
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (preserveDraft = false) => {
     try {
       const response = await fetch('/engine/options');
       if (!response.ok) throw new Error(`Engine options are unavailable (${response.status})`);
@@ -231,7 +232,7 @@ export const EngineSettings: React.FC = () => {
       setSavedMaxSeq(typeof body.saved_max_seq === 'number' ? body.saved_max_seq : null);
       // A settings file written before a flag existed arrives without it;
       // the default keeps the comparison below honest.
-      setOptions({ ...DEFAULTS, ...body.options });
+      if (!preserveDraft) setOptions({ ...DEFAULTS, ...body.options });
       setSaved({ ...DEFAULTS, ...body.options });
       if (!engineFileInitialized.current) {
         setEngineFileOpen(Boolean(body.options.engine_bin));
@@ -255,25 +256,54 @@ export const EngineSettings: React.FC = () => {
   const [hip, setHip] = useState<{ platform_supported: boolean; gfx?: string; driver?: string; supported: boolean; installed: boolean;
     installing: boolean; missing_bytes: number; reason?: string;
     download?: { downloaded_bytes: number; total_bytes: number; done: boolean; error?: string } } | null>(null);
-  useEffect(() => poll(async () => {
-    const response = await fetch('/engine/hip').catch(() => null);
-    if (response?.ok) await response.json().then(setHip).catch(() => undefined);
-  }, hip?.installing ? 700 : 3500), [hip?.installing]);
+  const [hipRefresh, setHipRefresh] = useState(0);
+  const hipTargetGeneration = useRef(0);
+  const [hipFailure, setHipFailure] = useState<Failure>();
+  const hipPollInterval = hip?.installing ? 700 : 3500;
+  useEffect(() => {
+    let current = true;
+    const generation = hipTargetGeneration.current;
+    const stop = poll(async () => {
+      try {
+        const response = await fetch('/engine/hip');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const status = await response.json();
+        if (current && generation === hipTargetGeneration.current) {
+          setHip(status);
+          setHipFailure(undefined);
+        }
+      } catch (reason) {
+        if (current && generation === hipTargetGeneration.current) setHipFailure(failureOf('hipControl', reason));
+      }
+    }, hipPollInterval);
+    return () => { current = false; stop(); };
+  }, [hipRefresh, hipPollInterval]);
+
+  const dirty = JSON.stringify(options) !== JSON.stringify(saved);
+  const gpuChanged = options.backend !== saved.backend || options.gpu !== saved.gpu;
+  const gpuOnly = gpuChanged && JSON.stringify({ ...options, backend: saved.backend, gpu: saved.gpu }) === JSON.stringify(saved);
+  // The package endpoint targets saved options, never the draft in the picker.
+  const canInstallHip = !macHost && runtime !== null && !busy && !gpuChanged && !hipFailure
+    && hip?.platform_supported && hip.supported && !hip.installed && !hip.installing;
+  // A different card's package is unknown until saved. Keep launch edits in the draft
+  // so this first PUT cannot unexpectedly restart the engine.
+  const saveHipCardFirst = options.backend === 'hip' && gpuChanged && !gpuOnly
+    && (options.gpu != null || saved.gpu != null);
+  const hipStatusUnknown = options.backend === 'hip' && (!hip || !!hipFailure);
+  const hipUnavailable = hipStatusUnknown || (options.backend === 'hip' && !hip?.installed);
+  const hipNotReady = hipUnavailable || (options.backend === 'hip' && gpuChanged);
 
   const controlHip = async (method: 'POST' | 'DELETE') => {
+    if (method === 'POST' && !canInstallHip) return;
     setError(null);
     try {
       const response = await fetch('/engine/hip', { method });
       if (!response.ok) throw new Error((await response.json()).error);
-      const status = await fetch('/engine/hip');
-      if (status.ok) setHip(await status.json());
+      setHipRefresh(value => value + 1);
     } catch (reason) {
       setError(failureOf('hipControl', reason));
     }
   };
-  const dirty = JSON.stringify(options) !== JSON.stringify(saved);
-  const gpuChanged = options.backend !== saved.backend || options.gpu !== saved.gpu;
-  const gpuOnly = gpuChanged && JSON.stringify({ ...options, backend: saved.backend, gpu: saved.gpu }) === JSON.stringify(saved);
   const backends: ComputeBackend[] = macHost ? ['auto', 'cpu'] :
     (['auto', 'cuda', 'hip', 'vulkan', 'cpu'] as const).filter(value => value !== 'hip' || hip?.platform_supported || options.backend === 'hip');
 
@@ -303,14 +333,30 @@ export const EngineSettings: React.FC = () => {
       const response = await fetch('/engine/options', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(options),
+        body: JSON.stringify(saveHipCardFirst ? { ...saved, backend: options.backend, gpu: options.gpu } : options),
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) throw new Error(body?.error || `Saving the engine options failed (${response.status})`);
+      if (gpuChanged) {
+        // The previous poll can settle before React cleans up its effect.
+        hipTargetGeneration.current++;
+        setHip(null);
+        setHipFailure(undefined);
+        setHipRefresh(value => value + 1);
+      }
       setSaved({ ...DEFAULTS, ...body.options });
       setNotice(gpuChanged ? gpuText[language].next : body.engine_restarted
         ? t('engineOptionsSavedRestarted')
         : t('engineOptionsSavedLater'));
+      if (saveHipCardFirst) {
+        setGpuReselect(false);
+        setInEffect(null);
+        setSavedMaxSeq(null);
+        setKvCacheNow(null);
+        setServerKvQ8Off(null);
+        await load(true);
+        return;
+      }
       if (restartAfterSaving && gpuOnly) {
         await restart();
         return;
@@ -359,15 +405,25 @@ export const EngineSettings: React.FC = () => {
   const gpu = options.gpu == null ? null : String(options.gpu);
   const gpuBackend = backend === 'cpu'
     ? (gpu?.startsWith('vulkan:') ? 'vulkan' : gpu ? 'cuda' : 'cpu')
-    : backend === 'auto' ? 'cuda' : backend === 'hip' ? null : backend;
+    : backend === 'auto' ? 'cuda' : backend;
   useEffect(() => {
     setInventory(null);
-    if (macHost || !gpuBackend) return;
+    if (macHost) return;
     let current = true;
     void fetch(`/v1/system/gpus?backend=${gpuBackend}`, { headers: SELF_READ })
       .then(response => (response.ok ? response.json() : null))
       .then((data: GpuInventory | null) => {
-        if (current && data) setInventory({ backend, gpuBackend, savedBackend: saved.backend, savedGpu: saved.gpu, data });
+        if (!current || !data) return;
+        if (gpuBackend === 'hip') {
+          // Older services may ignore the backend and return the CUDA inventory.
+          const cards = Array.isArray(data.cards) ? data.cards.filter(card =>
+            typeof card?.pci === 'string' && /^(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$/i.test(card.pci)
+            && typeof card.uuid === 'string' && /^vulkan:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(card.uuid)
+          ) : null;
+          const { chosen_uuid } = data;
+          data = { ...data, cards, chosen_uuid: saved.gpu && cards?.some(card => card.uuid === chosen_uuid) ? chosen_uuid : null };
+        }
+        setInventory({ backend, gpuBackend, savedBackend: saved.backend, savedGpu: saved.gpu, data });
       })
       .catch(() => {
         if (current) setInventory(null);
@@ -382,7 +438,7 @@ export const EngineSettings: React.FC = () => {
   const chosenCard = resolvedGpu ?? previewGpu ?? gpu;
   const selectedCard = cards?.cards?.find(card => card.uuid === chosenCard);
   const cardMissing = chosenCard !== null && !selectedCard;
-  const showGpuChoice = !macHost && (options.gpu != null || (gpuBackend && Boolean(cards?.cards?.length)));
+  const showGpuChoice = !macHost && (options.gpu != null || Boolean(cards?.cards?.length));
 
   const numberField = (key: NumberKey, label: string, placeholder: string, hint: string, min: number, max: number, step: number, hintMore?: string) => (
     <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
@@ -421,7 +477,7 @@ export const EngineSettings: React.FC = () => {
               type="button"
               role="radio"
               aria-checked={options.backend === value}
-              disabled={value === 'hip' && !hip?.installed}
+              disabled={value === 'hip' && !(hip?.platform_supported && (hip.supported || hip.installed))}
               onClick={() => setOptions(current => {
                 if (current.backend === value) return current;
                 if (value === 'cpu') return { ...current, backend: value };
@@ -438,18 +494,22 @@ export const EngineSettings: React.FC = () => {
           ))}
         </div>
         <span className="mt-2 block text-xs leading-5 text-zinc-500 dark:text-zinc-400">{tt(macHost && options.backend !== 'cpu' ? 'computeBackendHint_macAuto' : `computeBackendHint_${options.backend}`)}</span>
+        {!macHost && hipFailure && <FailureNote compact failure={hipFailure} />}
         {!macHost && (hip?.platform_supported || options.backend === 'hip') && hip && (
           <div className="mt-2 space-y-1 text-xs text-zinc-600 dark:text-zinc-300">
             <div>{[hip.gfx, hip.driver].filter(Boolean).join(' · ')}</div>
             {hip.reason && <Notice variant="plain" tone="info" text={ruFixSettings[language].hipUnavailable}><ReasonDetails text={hip.reason} /></Notice>}
-            {hip.download?.error && <FailureNote failure={{ key: 'hipDownload', detail: hip.download.error }} action={{ label: tt('hipInstall'), run: () => void controlHip('POST') }} />}
+            {gpuChanged && (options.backend === 'hip' || !hip.installed) && (
+              <Notice variant="plain" tone="info" text={gpuText[language].save} />
+            )}
+            {hip.download?.error && <FailureNote failure={{ key: 'hipDownload', detail: hip.download.error }} action={canInstallHip ? { label: tt('hipInstall'), run: () => void controlHip('POST') } : undefined} />}
             {hip.installing ? (
               <div>
                 <span role="status">{tt('hipInstalling')}</span>
                 {Boolean(hip.download?.total_bytes) && <progress max={hip.download!.total_bytes} value={hip.download!.downloaded_bytes} />}
                 {!hip.download?.done && <button type="button" onClick={() => void controlHip('DELETE')}>{tt('hipCancel')}</button>}
               </div>
-            ) : hip.supported && !hip.installed && (
+            ) : canInstallHip && (
               <SecondaryButton onClick={() => void controlHip('POST')}>
                 {tt('hipInstall')}{hip.missing_bytes > 0 ? ` · ${formatSize(hip.missing_bytes, language)}` : ''}
               </SecondaryButton>
@@ -479,11 +539,20 @@ export const EngineSettings: React.FC = () => {
               className="mt-2"
               inputClassName={CONTROL}
               options={[
-                { value: '', label: t('gpuChoiceFirst') },
+                { value: '', label: backend === 'hip' ? gpuText[language].hipAuto : t('gpuChoiceFirst') },
                 ...(cardMissing ? [{ value: String(chosenCard), label: t('gpuChoiceMissing').replace('{index}', String(chosenCard)) }] : []),
-                ...(cards?.cards ? cards.cards.map(card => ({ value: card.uuid, label: `${card.index}: ${card.name} · ${formatSize(card.memory_gb * 1024 ** 3, language, 0)}` })) : []),
+                ...(cards?.cards ? cards.cards.map(card => {
+                  const memory = formatSize(card.memory_gb * 1024 ** 3, language, 0);
+                  // HIP numbers cards its own way: the card is named by its PCI slot, not by Vulkan's index.
+                  return backend === 'hip'
+                    ? { value: card.uuid, label: `PCI ${card.pci} · ${memory}`, hint: card.name }
+                    : { value: card.uuid, label: `${card.index}: ${card.name} · ${memory}` };
+                }) : []),
               ]}
             />
+          )}
+          {backend === 'hip' && showGpuChoice && selectedCard && (
+            <p className="mt-1 wrap-anywhere text-xs leading-5 text-zinc-600 dark:text-zinc-300">{selectedCard.name}</p>
           )}
           {runningGpu && <p className="mt-2 text-xs leading-5 text-zinc-500 dark:text-zinc-400">{gpuText[language].running}: {runningGpu}</p>}
           {showGpuChoice && cardMissing && (
@@ -669,17 +738,19 @@ export const EngineSettings: React.FC = () => {
         <button
           type="button"
           onClick={() => void save()}
-          disabled={!dirty || busy}
+          disabled={!dirty || busy || (hipStatusUnknown && !gpuOnly && !saveHipCardFirst)}
           className="inline-flex items-center gap-2 rounded-lg bg-linear-to-r from-orange-500 to-pink-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
         >
-          {busy ? <Loader2 size={14} className="animate-spin" /> : null} {gpuOnly ? gpuText[language].save : t('saveAndRestartEngine')}
+          {busy ? <Loader2 size={14} className="animate-spin" /> : null}
+          {saveHipCardFirst ? `${gpuText[language].save} · ${t('gpuChoice')}`
+            : gpuOnly || hipUnavailable ? gpuText[language].save : t('saveAndRestartEngine')}
         </button>
         <button
           type="button"
           // A restart applies what is saved, so anything typed and not saved
           // is saved first: the button does what the page shows.
           onClick={() => void (dirty ? save(true) : restart())}
-          disabled={busy}
+          disabled={busy || hipNotReady}
           className="inline-flex items-center gap-2 rounded-lg border border-zinc-300 px-3 py-2 text-xs font-semibold text-zinc-700 hover:border-pink-400 hover:text-pink-600 disabled:opacity-50 dark:border-white/15 dark:text-zinc-200"
         >
           <RotateCw size={13} /> {t('restartEngine')}

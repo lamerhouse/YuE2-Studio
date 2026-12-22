@@ -4,11 +4,111 @@ import { expect, it, vi } from 'vitest';
 import { I18nProvider } from '../../context/I18nContext';
 import { en } from '../../i18n/en';
 import { errorNoteStrings } from '../../i18n/errorNote';
+import { midiEditorStrings } from '../../i18n/midiEditor';
 import { musicSourceStrings } from '../../i18n/musicSource';
+import { muscriptorStrings } from '../../i18n/muscriptor';
 import { toolsPageStrings } from '../../i18n/toolsPage';
+import { toolResultStrings } from '../../i18n/toolResult';
 import { formatSize } from '../../services/fileSize';
 import { toolDevicesFixture } from '../toolDevicesFixture';
 import { MidiTool } from './MidiTool';
+
+it('sends validated MuScriptor settings only for the selected track and non-vocal model', async () => {
+  const strings = muscriptorStrings.en;
+  const requests: unknown[] = [];
+  let accept: (() => void) | undefined;
+  let run: object | null = null;
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/v1/tools/devices') return Response.json(toolDevicesFixture);
+    if (url === '/v1/midi') return Response.json({
+      runtime_build: 'cpu', tool_installed: true, default_size: 'medium', download: null, run,
+      sizes: ['medium', 'large', 'vocal'].map(id => ({ id, installed: true, missing_bytes: 0 })),
+    });
+    if (url === '/v1/midi/transcribe' && init?.method === 'POST') {
+      requests.push(JSON.parse(String(init.body)));
+      return new Promise<Response>(resolve => { accept = () => resolve(Response.json({ started: true })); });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const selectTrack = (songId: string) => act(async () => {
+    root.render(<I18nProvider><MidiTool songId={songId} songTitle={songId} /></I18nProvider>);
+  });
+  const start = () => [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === en.midiStart)!;
+  const selectModel = (name: string) => act(async () => {
+    [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(item => item.textContent?.startsWith(name))!.click();
+  });
+  const field = (name: string) => [...host.querySelectorAll('label')]
+    .find(label => label.textContent?.trim() === name)!.querySelector('input')!;
+  const temperature = (text: string) => act(() => {
+    const input = field(strings.temperature);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const expectLocked = () => {
+    expect(start().disabled).toBe(true);
+    expect(field(strings.temperature).disabled).toBe(true);
+    expect(field(strings.names.drums).disabled).toBe(true);
+  };
+  try {
+    localStorage.setItem('language', 'en');
+    await selectTrack('first');
+    await act(async () => start().click());
+    expect(requests).toStrictEqual([{ song_id: 'first', size: 'medium' }]);
+    expectLocked();
+    await act(async () => accept!());
+
+    act(() => [...host.querySelectorAll('summary')].find(item => item.textContent === strings.advanced)!.click());
+    act(() => field(strings.names.drums).closest('details')!.querySelector('summary')!.click());
+    act(() => field(strings.names.drums).click());
+    temperature('-1');
+    expect(start().disabled).toBe(true);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(strings.temperature);
+    await act(async () => start().click());
+    expect(requests).toHaveLength(1);
+
+    await selectModel(en.midiSize_vocal);
+    expect(host.textContent).not.toContain(strings.advanced);
+    await act(async () => start().click());
+    expect(requests[1]).toStrictEqual({ song_id: 'first', size: 'vocal' });
+    await act(async () => accept!());
+    await selectModel(en.midiSize_large);
+    expect(field(strings.temperature).value).toBe('-1');
+    expect(start().disabled).toBe(true);
+    temperature('0');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => start().click());
+    expect(requests[2]).toStrictEqual({
+      song_id: 'first', size: 'large', muscriptor: { instruments: ['drums'], temperature: 0 },
+    });
+    await act(async () => accept!());
+    run = { song_id: 'first', stage: 'preparing', size: 'large', done: false, batch: null };
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expectLocked();
+    run = { ...run, song_id: 'other', batch: { done: 0, total: 2, queued: ['first'], failed: [] } };
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expectLocked();
+
+    run = null;
+    await selectTrack('second');
+    expect(field(strings.temperature).value).toBe('');
+    expect(field(strings.names.drums).checked).toBe(false);
+    await act(async () => start().click());
+    expect(requests[3]).toStrictEqual({ song_id: 'second', size: 'large' });
+  } finally {
+    await act(async () => {
+      accept?.();
+      root.unmount();
+    });
+    host.remove();
+    localStorage.removeItem('language');
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
 
 it('names the initiating MIDI size through weights, shared runtime, and a changed selection', async () => {
   const page = toolsPageStrings.en;
@@ -60,12 +160,17 @@ it('names the initiating MIDI size through weights, shared runtime, and a change
     await act(async () => root.render(<I18nProvider><MidiTool songId="test-track" songTitle="Test track" /></I18nProvider>));
     download = { ...runtime, model_id: undefined };
     await nextStatus();
+    expect(host.textContent).not.toContain(muscriptorStrings.en.advanced);
     expect(header()).toContain(`${musicSourceStrings.en.transferStages.downloading} · ${formatSize(runtime.downloaded_bytes, 'en')} / ${formatSize(runtime.total_bytes, 'en')}`);
     expect(button(en.cancelDownload)).toBeDefined();
     download = null;
     await nextStatus();
     await act(async () => model(en.midiSize_small)!.click());
-    await act(async () => button(page.download('MuScriptor (fast)', formatSize(5000, 'en')))!.click());
+    const downloadSmall = button(page.download('MuScriptor (fast)', formatSize(5000, 'en')));
+    expect(downloadSmall?.disabled).toBe(false);
+    expect(host.textContent?.toLowerCase()).not.toContain(page.nonCommercial.toLowerCase());
+    expect(host.textContent).not.toContain('CC BY-NC 4.0');
+    await act(async () => downloadSmall!.click());
     expect(install).toHaveBeenLastCalledWith('small');
     await nextStatus();
     expectProgress('MuScriptor (fast)', weights);
@@ -160,7 +265,8 @@ it('loads the finished MIDI even when the in-flight status response was stale', 
   const active = { song_id: songId, title: 'Quick track', size: 'medium', stage: 'transcribing',
     chunks_done: 0, chunks_total: 1, notes: 0, started_ms: 1000, elapsed_ms: 1,
     done: false, error: null, file: null, progress: 0, batch: null };
-  const finished = { ...active, stage: 'done', done: true, chunks_done: 1, progress: 1, file: 'quick-track.mid' };
+  const notes = [{ pitch: 60, start: 299, end: 300, instrument: 'piano' }];
+  const finished = { ...active, stage: 'done', done: true, chunks_done: 1, notes: notes.length, progress: 1, file: 'quick-track.mid' };
   let run: typeof active | typeof finished | null = null;
   const pending: { releaseStatus?: () => void; acceptTranscription?: () => void } = {};
   let midiReads = 0;
@@ -181,7 +287,7 @@ it('loads the finished MIDI even when the in-flight status response was stale', 
     }
     if (url === `/v1/library/songs/${songId}/midi`) {
       midiReads += 1;
-      if (run === finished) return Response.json({ file: finished.file, size: 'medium', instruments: [], notes: [] });
+      if (run === finished) return Response.json({ file: finished.file, size: 'medium', instruments: ['piano'], notes });
     }
     return new Response(null, { status: 404 });
   });
@@ -201,7 +307,19 @@ it('loads the finished MIDI even when the in-flight status response was stale', 
     run = finished;
     await act(async () => pending.releaseStatus!());
     await pollStatus();
-    expect(button(en.midiSave)).toBeDefined();
+    const canvas = host.querySelector('canvas')!;
+    expect(canvas.width).toBeGreaterThan(10000);
+    const roll = canvas.parentElement!;
+    const player = roll.parentElement!;
+    const result = player.parentElement!;
+    expect(roll.classList.contains('overflow-x-auto')).toBe(true);
+    expect(player.classList.contains('min-w-0')).toBe(true);
+    expect(result.matches('.grid.min-w-0.grid-cols-1')).toBe(true);
+    for (const label of [toolResultStrings.en.songFromNotes, midiEditorStrings.en.midiEdEdit, en.midiSave, toolsPageStrings.en.midiDelete]) {
+      const action = button(label);
+      expect(action?.disabled).toBe(false);
+      expect(action?.closest('.flex-wrap')?.parentElement).toBe(result);
+    }
     expect(midiReads).toBe(2);
     await pollStatus();
     expect(midiReads).toBe(2);

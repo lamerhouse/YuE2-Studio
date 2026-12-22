@@ -13,7 +13,7 @@ import { onDjLoad, onDjMode, previousDjDeck, rememberDjDecks, takeDjLoad, type D
 import { semitonesFromPlaybackRate } from '../../services/playbackTempo';
 import { DjStemControls, type DjStemError } from './DjStemControls';
 import { DjPitchFader } from './DjPitchFader';
-import { measureDjRack } from '../../services/djRackLayout';
+import { djRackGeometry, measureDjRack } from '../../services/djRackLayout';
 import { cancelDjSeparation, readDjNativeStems, readDjSeparationStatus, startDjSeparation, installDjSeparationEngine, djEngineReady, type DjSeparationEngine, type DjSeparationStatus } from '../../services/djSeparation';
 import { useI18n } from '../../context/I18nContext';
 import { djStemName, djStrings } from '../../i18n/dj';
@@ -24,6 +24,12 @@ import { ErrorNote } from '../kit/ErrorNote';
 const useDj = () => djStrings[useI18n().language];
 
 type DeckIndex = 0 | 1;
+type DjEntry = { load?: DjLoad; A?: DjDeckResume; B?: DjDeckResume };
+type StemLoad = {
+  refresh?: { failed: boolean };
+  applyInitial?: () => void;
+};
+type StemLoadError = { songId: string; detail: string; retry: () => void };
 type BrowserSource = 'all' | 'unassigned' | 'liked' | 'stems' | `collection:${string}`;
 type SeparationAction =
   | { kind: 'install'; engine: DjSeparationEngine }
@@ -45,21 +51,26 @@ const slider = 'h-1.5 w-full cursor-pointer accent-sky-400';
 /** Desktop: the decks are a single fixed control surface, not a scroll pane.
  * The browser flexes independently. Measure the unscaled rack and fit the
  * entire surface to the space remaining above the crossfader and browser. */
-function DjDeckRack({ children }: { children: React.ReactNode }) {
+function DjDeckRack({ children, libraryOpen }: { children: React.ReactNode; libraryOpen: boolean }) {
   const host = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const [layout, setLayout] = useState({ width: 1560, preferredHeight: 560, scale: 1 });
+  const [layout, setLayout] = useState(() => ({
+    ...djRackGeometry(window.innerHeight, libraryOpen), width: 1320, preferredHeight: 560, scale: 1,
+  }));
   useLayoutEffect(() => {
     const area = host.current, rack = content.current;
     if (!area || !rack) return;
     const measure = () => {
       if (window.innerWidth < 1024) return;
-      const measured = measureDjRack(area.clientWidth, area.clientHeight, rack.offsetHeight);
+      const geometry = djRackGeometry(window.innerHeight, libraryOpen);
+      const measured = measureDjRack(area.clientWidth, area.clientHeight, rack.offsetHeight, geometry.minWidth);
       if (!measured) return;
       setLayout(previous => {
         const scale = measured.scale ?? previous.scale;
-        return previous.width === measured.width && previous.preferredHeight === measured.preferredHeight && Math.abs(previous.scale - scale) < .0001
-          ? previous : { ...measured, scale };
+        return previous.stemPanelMaxHeight === geometry.stemPanelMaxHeight
+          && previous.wheelWidth === geometry.wheelWidth && previous.railHeight === geometry.railHeight
+          && previous.width === measured.width && previous.preferredHeight === measured.preferredHeight && Math.abs(previous.scale - scale) < .0001
+          ? previous : { ...geometry, ...measured, scale };
       });
     };
     const observer = new ResizeObserver(measure);
@@ -68,12 +79,17 @@ function DjDeckRack({ children }: { children: React.ReactNode }) {
     window.addEventListener('resize', measure);
     measure();
     return () => { observer.disconnect(); window.removeEventListener('resize', measure); };
-  }, []);
+  }, [libraryOpen]);
   return <div ref={host} data-testid="dj-deck-rack"
     className="min-w-0 lg:relative lg:min-h-0 lg:shrink lg:h-[var(--rack-preferred-height)] lg:overflow-hidden"
-    style={{ '--rack-preferred-height': layout.preferredHeight + 'px', '--rack-width': layout.width + 'px', '--rack-scale': layout.scale } as React.CSSProperties}>
+    style={{
+      '--rack-preferred-height': layout.preferredHeight + 'px', '--rack-width': layout.width + 'px', '--rack-scale': layout.scale,
+      '--wheel-width': layout.wheelWidth + 'px', '--rail-height': layout.railHeight + 'px',
+      '--transport-height': layout.transportHeight + 'px',
+      '--stem-panel-max-height': layout.stemPanelMaxHeight + 'px',
+    } as React.CSSProperties}>
     <div ref={content}
-      className="flex items-stretch gap-3 overflow-x-auto lg:absolute lg:left-1/2 lg:top-0 lg:w-[var(--rack-width)] lg:origin-top lg:overflow-visible lg:[transform:translateX(-50%)_scale(var(--rack-scale))]">
+      className="grid min-w-0 grid-cols-1 items-stretch gap-3 md:grid-cols-2 lg:absolute lg:left-1/2 lg:top-0 lg:flex lg:w-[var(--rack-width)] lg:origin-top lg:overflow-visible lg:[transform:translateX(-50%)_scale(var(--rack-scale))]">
       {children}
     </div>
   </div>;
@@ -108,7 +124,7 @@ const MixerMeter: React.FC<{ deck: DjDeck; color: string }> = ({ deck, color }) 
     draw();
     return () => window.cancelAnimationFrame(frame);
   }, [deck, color]);
-  return <canvas ref={canvas} width={500} height={58} className="h-10 w-full rounded-lg bg-black/70" aria-label={s.spectrum} />;
+  return <canvas ref={canvas} width={500} height={58} className="h-10 w-full rounded-lg bg-black/70 lg:h-8 lg:w-1/3" aria-label={s.spectrum} />;
 };
 
 
@@ -141,11 +157,11 @@ const JogWheel: React.FC<{ deck: DjDeck; side: 'A' | 'B'; color: string }> = ({ 
     return () => cancelAnimationFrame(frame);
   }, [deck]);
   return (
-    <div className="flex flex-col items-center gap-1.5">
-      <div className="relative h-[344px] w-[360px] shrink-0 rounded-xl border border-zinc-600/70 bg-[linear-gradient(145deg,#34363b,#141519_52%,#2b2d33)] p-3 shadow-[inset_0_2px_2px_#ffffff18,0_9px_25px_#000a]">
-        <span className="absolute left-4 top-2 text-[11px] font-bold tracking-[0.22em] text-zinc-400">{s.turntable(side)}</span>
+    <div className="flex w-full min-w-0 flex-col items-center gap-1.5">
+      <div className="relative aspect-[360/344] w-full max-w-[360px] shrink-0 rounded-xl border border-zinc-600/70 bg-[linear-gradient(145deg,#34363b,#141519_52%,#2b2d33)] p-3 shadow-[inset_0_2px_2px_#ffffff18,0_9px_25px_#000a] lg:max-w-[var(--wheel-width)] [container-type:inline-size]">
+        <span className="absolute inset-x-1 top-0 text-[11px] font-bold tracking-tight text-zinc-400">{s.turntable(side)}</span>
         <span className="absolute bottom-3 left-3 h-2 w-2 rounded-full border border-zinc-600 bg-zinc-900 shadow-[0_0_2px_#fff5]" />
-        <span className="absolute right-3 top-3 h-2 w-2 rounded-full border border-zinc-600 bg-zinc-900 shadow-[0_0_2px_#fff5]" />
+        <span className="absolute right-1 top-5 h-2 w-2 rounded-full border border-zinc-600 bg-zinc-900 shadow-[0_0_2px_#fff5]" />
         <div
           role="slider" tabIndex={0} aria-label={s.scratchDeck(side)}
           aria-valuemin={0} aria-valuemax={Math.max(1, deck.state.duration)}
@@ -178,9 +194,9 @@ const JogWheel: React.FC<{ deck: DjDeck; side: 'A' | 'B'; color: string }> = ({ 
           }}
           onPointerCancel={() => { previous.current = null; deck.endScratch(); }}
           onLostPointerCapture={() => { previous.current = null; deck.endScratch(); }}
-          className="absolute left-3 top-7 grid h-[306px] w-[306px] touch-none cursor-grab select-none place-items-center rounded-full border-[3px] border-zinc-500 bg-zinc-950 shadow-[0_0_0_3px_#0b0c0f,0_0_0_5px_#444650,0_9px_18px_#000c] active:cursor-grabbing"
+          className="absolute left-[3.35%] top-[max(20px,8.2%)] grid aspect-square w-[min(85.5%,calc(95%_-_26px))] touch-none cursor-grab select-none place-items-center rounded-full border-[3px] border-zinc-500 bg-zinc-950 shadow-[0_0_0_3px_#0b0c0f,0_0_0_5px_#444650,0_9px_18px_#000c] active:cursor-grabbing"
         >
-          <div ref={record} className="pointer-events-none relative h-[294px] w-[294px] rounded-full border-[6px] border-[#202125] shadow-[inset_0_0_12px_#000,0_2px_5px_#000]" style={{
+          <div ref={record} className="pointer-events-none relative aspect-square w-[98%] rounded-full border-[6px] border-[#202125] shadow-[inset_0_0_12px_#000,0_2px_5px_#000]" style={{
             background: 'repeating-radial-gradient(circle at center,#26282c 0px,#141518 2px,#222428 3px,#101114 5px,#191a1d 6px)'
           }}>
             <div className="absolute inset-0 rounded-full" style={{
@@ -189,15 +205,15 @@ const JogWheel: React.FC<{ deck: DjDeck; side: 'A' | 'B'; color: string }> = ({ 
               maskImage: 'radial-gradient(transparent 0 43%,black 46% 49%,transparent 52%)'
             }} />
             <div className="absolute inset-[27%] grid place-items-center rounded-full border-[5px] border-zinc-950 shadow-[0_0_0_1px_#9998,0_0_0_4px_#111]" style={{ background: `linear-gradient(145deg,${color},#111827 80%)` }}>
-              <div className="text-center text-[19px] font-black italic tracking-tight text-white drop-shadow-md">YuE2 DJ</div>
-              <span className="absolute bottom-3 text-[10px] font-bold tracking-[0.2em] text-white/70">33⅓ RPM</span>
+              <div className="text-center text-[min(19px,7cqw)] font-black italic tracking-tight text-white drop-shadow-md">YuE2 DJ</div>
+              <span className="absolute bottom-[8%] whitespace-nowrap text-[min(10px,5cqw)] font-bold text-white/70">33⅓ RPM</span>
             </div>
             <span className="absolute left-1/2 top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-500 bg-slate-100 shadow-md" />
             <span className="absolute left-1/2 top-1 h-1 w-2 -translate-x-1/2 rounded-sm bg-white/80" />
           </div>
         </div>
         {/* Tonearm and cartridge stay fixed while the record spins. */}
-        <svg className="pointer-events-none absolute right-1 top-9 h-[252px] w-[118px] drop-shadow-[1px_2px_2px_#000]" viewBox="0 0 84 180" aria-hidden="true">
+        <svg className="pointer-events-none absolute right-[1.1%] top-[10.5%] h-[73.7%] w-[33%] drop-shadow-[1px_2px_2px_#000]" viewBox="0 0 84 180" aria-hidden="true">
           <circle cx="66" cy="15" r="14" fill="#1b1e23" stroke="#7a7d83" strokeWidth="3"/>
           <circle cx="66" cy="15" r="5" fill="#a1a5ae"/>
           <path d="M66 15 L69 61 Q69 74 62 89 L22 143" fill="none" stroke="#25272e" strokeWidth="10" strokeLinecap="round"/>
@@ -205,9 +221,11 @@ const JogWheel: React.FC<{ deck: DjDeck; side: 'A' | 'B'; color: string }> = ({ 
           <path d="M20 135 L10 154" stroke="#eef2f7" strokeWidth="8" strokeLinecap="round"/>
           <path d="M10 153 L7 164" stroke="#171a1f" strokeWidth="6" strokeLinecap="round"/>
         </svg>
-        <div className="absolute bottom-3 right-3 rounded border border-white/10 bg-black/70 px-1.5 py-0.5 text-[10px] font-bold" style={{color}}>{deck.state.scratching ? s.statusScratch : deck.state.playing ? s.statusOnAir : s.statusStop}</div>
       </div>
-      <span className="text-center text-[10px] text-zinc-400">{deck.state.scratching ? (deck.state.scratchReady ? s.scratching : s.preparingScratch) : s.grabVinyl}</span>
+      <div className="flex w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1 text-center text-[10px]">
+        <span className="pointer-events-none rounded border border-white/10 bg-black/70 px-1.5 py-0.5 font-bold" style={{ color }}>{deck.state.scratching ? s.statusScratch : deck.state.playing ? s.statusOnAir : s.statusStop}</span>
+        <span className="text-zinc-400">{deck.state.scratching ? (deck.state.scratchReady ? s.scratching : s.preparingScratch) : s.grabVinyl}</span>
+      </div>
     </div>
   );
 };
@@ -216,9 +234,9 @@ const EqSlider: React.FC<{ label: string; value: number; onChange: (value: numbe
   const s = useDj();
   return (
     <div className="flex min-w-0 flex-col gap-1 text-[10px] font-semibold uppercase text-zinc-400">
-      <div className="flex items-center justify-between gap-2"><span>{label}</span>
-        <div className="flex items-center gap-2"><span className="tabular-nums text-zinc-200">{value > 0 ? '+' : ''}{value} dB</span>
-          <button type="button" onClick={() => onChange(0)} className="rounded border border-white/10 px-1 text-zinc-400 hover:bg-white/10 hover:text-white" title={s.resetEq(label)} aria-label={s.resetEq(label)}>↺</button>
+      <div className="flex flex-wrap items-center justify-between gap-1"><span>{label}</span>
+        <div className="flex items-center gap-1"><span className="tabular-nums text-zinc-200">{value > 0 ? '+' : ''}{value} dB</span>
+          <button type="button" onClick={() => onChange(0)} className="size-7 rounded border border-white/10 text-zinc-400 hover:bg-white/10 hover:text-white" title={s.resetEq(label)} aria-label={s.resetEq(label)}>↺</button>
         </div>
       </div>
       <input className={slider} type="range" min="-18" max="12" step="1" value={value} onChange={event => onChange(Number(event.target.value))}
@@ -234,11 +252,12 @@ const DjDeckPanel: React.FC<{
   installingEngine: DjSeparationEngine | null;
   actionBusy: boolean;
   requestedTrackUnavailable?: boolean;
+  libraryOpen: boolean;
   stemError: DjStemError | null;
   onInstall: (engine: DjSeparationEngine) => void;
   onSeparate: (index: DeckIndex, engine: DjSeparationEngine) => void;
   onCancel: (songId: string) => void;
-}> = ({ mixer, index, library, onSelect, onLoad, onTap, separation, installingEngine, actionBusy, requestedTrackUnavailable, stemError, onInstall, onSeparate, onCancel }) => {
+}> = ({ mixer, index, library, onSelect, onLoad, onTap, separation, installingEngine, actionBusy, requestedTrackUnavailable, libraryOpen, stemError, onInstall, onSeparate, onCancel }) => {
   const s = useDj();
   const { t } = useI18n();
   const deck = mixer.decks[index];
@@ -262,31 +281,35 @@ const DjDeckPanel: React.FC<{
       onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropHover(true); }}
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropHover(false); }}
       onDrop={drag}
-      className={`min-w-[345px] flex-1 rounded-xl border p-3 transition-all ${dropHover ? 'border-fuchsia-500 bg-fuchsia-500/10' : 'border-white/10 bg-zinc-900/80'}`}
+      className={`min-w-0 flex-1 rounded-xl border p-3 transition-colors [overflow-wrap:anywhere] lg:p-1.5 ${dropHover ? 'border-fuchsia-500 bg-fuchsia-500/10' : 'border-white/10 bg-zinc-900/80'}`}
       aria-label={s.deck(side)}
     >
-      <div className="mb-3 flex items-center gap-3">
+      <div className="mb-3 flex flex-wrap items-center gap-3 lg:mb-1 lg:flex-nowrap">
         <span className="rounded px-2 py-1 text-sm font-black text-white" style={{ background: color }}>{side}</span>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-bold text-white">{state.song?.title ?? s.dragSong(side)}</div>
-          <div className="truncate text-[11px] text-zinc-400">{state.song ? state.song.style : s.dropHint}</div>
+          <div className={`text-sm font-bold text-white ${state.song ? 'lg:truncate' : 'whitespace-normal'}`} title={state.song?.title}>
+            {state.song ? state.song.title : s.dragSong(side)}
+          </div>
+          <div className={`text-[11px] text-zinc-400 ${state.song ? 'lg:truncate' : 'whitespace-normal'}`} title={state.song?.style}>
+            {state.song ? state.song.style : libraryOpen ? s.dropHint : s.myLibrary}
+          </div>
         </div>
         <span className="font-mono text-xs tabular-nums text-zinc-300">{TIME(state.time)} / {TIME(state.duration)}</span>
+        <MixerMeter deck={deck} color={color} />
       </div>
       {requestedTrackUnavailable && <div className="mb-3">
         <ErrorNote compact text={`${s.deck(side)}: ${t('songNotAvailable')}`} />
       </div>}
-      <MixerMeter deck={deck} color={color} />
       <div onClick={jumpToPercent} role="slider" tabIndex={0} aria-label={s.seekDeck(side)}
         aria-valuemin={0} aria-valuemax={Math.max(1, state.duration)} aria-valuenow={Math.min(state.time, state.duration || 1)}
         onKeyDown={event => {
           if (event.key === 'ArrowRight') deck.seek(state.time + 5);
           if (event.key === 'ArrowLeft') deck.seek(state.time - 5);
         }}
-        className="mt-2 h-2 w-full cursor-pointer overflow-hidden rounded-full bg-zinc-700">
+        className="mt-2 h-2 w-full cursor-pointer overflow-hidden rounded-full bg-zinc-700 lg:mt-1">
         <div className="h-full rounded-full" style={{ width: pct(state.duration ? state.time / state.duration : 0), background: color }} />
       </div>
-      <div className="mt-3 flex flex-wrap justify-center gap-2">
+      <div className="mt-3 flex flex-wrap justify-center gap-2 lg:mt-1 lg:[&>button]:min-h-[var(--transport-height)]">
         <button type="button" disabled={!state.song} onClick={() => deck.toggle()} className={`${button} flex items-center gap-1.5 bg-white/10 px-4`}>
           {state.playing ? <Pause size={16} /> : <Play size={16} />} {state.playing ? s.pause : s.play}
         </button>
@@ -295,32 +318,32 @@ const DjDeckPanel: React.FC<{
         <button type="button" disabled={!state.song} onClick={() => { if (!mixer.sync(index)) onTap(index); }} className={button} title={s.syncHint}>{s.sync}</button>
         <button type="button" disabled={!state.song} onClick={() => deck.seek(0)} className={button} title={s.backToStart} aria-label={s.backToStart}><RotateCcw size={14} /></button>
       </div>
-      <div className="mt-2 grid min-w-0 gap-2 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)]">
-      <div className="flex flex-wrap items-center justify-center gap-3 rounded-xl border border-white/5 bg-black/20 p-2 lg:flex-nowrap lg:[zoom:0.65]">
+      <div className="mt-2 grid min-w-0 grid-cols-1 gap-2 lg:mt-1 lg:grid-cols-[minmax(0,1fr)_minmax(128px,23%)] lg:gap-1">
+      <div className="flex flex-wrap items-center justify-center gap-3 rounded-xl border border-white/5 bg-black/20 p-2 lg:grid lg:grid-cols-[minmax(0,1fr)_158px_minmax(122px,25%)] lg:gap-1 lg:p-1">
         <JogWheel deck={deck} side={side} color={color} />
         <DjPitchFader deck={deck} side={side} color={color} />
-        <div className="flex min-w-[118px] max-w-[160px] flex-1 flex-col justify-center gap-4">
-          <div className="flex flex-col gap-2 rounded-md border border-white/10 bg-black/25 p-2">
+        <div className="flex min-w-[118px] max-w-[160px] flex-1 flex-col justify-center gap-4 lg:max-w-none lg:gap-1">
+          <div className="flex flex-col gap-2 rounded-md border border-white/10 bg-black/25 p-2 lg:gap-1 lg:p-1">
             <span className="text-[10px] font-bold tracking-wider text-zinc-400">{s.beatControl}</span>
             <span className="font-mono text-xs tabular-nums text-zinc-200">{s.originalBpm(state.bpm?.toFixed(1) ?? '—')}</span>
-            <button className={button} type="button" onClick={() => onTap(index)}>{s.tapBpm}</button>
+            <button className={`${button} lg:px-1`} type="button" onClick={() => onTap(index)}>{s.tapBpm}</button>
             <span className="text-[10px] leading-4 text-zinc-500">{s.semitones(semitonesFromPlaybackRate(state.rate).toFixed(1))}</span>
           </div>
-          <div className="rounded-md border border-white/10 bg-black/25 p-2">
-            <div className="mb-2 flex items-center justify-between gap-2 text-[10px] font-semibold text-zinc-400">
+          <div className="rounded-md border border-white/10 bg-black/25 p-2 lg:p-1">
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-1 text-[10px] font-semibold text-zinc-400">
               <span>{s.deckGain}</span>
-              <button type="button" className="text-sky-300 hover:text-white" onClick={() => mixer.gain(index, 1)}>{s.reset}</button>
+              <button type="button" className="min-h-7 px-1 text-sky-300 hover:text-white" onClick={() => mixer.gain(index, 1)}>{s.reset}</button>
             </div>
             <input className={slider} type="range" min="0" max="1.5" step="0.01" value={state.level}
               onChange={event => mixer.gain(index, Number(event.target.value))} aria-label={s.gainOf(side)} />
           </div>
         </div>
       </div>
-      <div className="grid grid-cols-3 content-center gap-2 rounded-lg bg-black/30 p-2 lg:grid-cols-1">
+      <div className="grid min-w-0 grid-cols-1 content-center gap-2 rounded-lg bg-black/30 p-2 lg:gap-1 lg:p-1 [&>label>span]:flex-wrap [&>label_button]:min-h-7">
         <EqSlider label={s.low} value={state.eq[0]} onChange={value => deck.equalizer(0, value)} />
         <EqSlider label={s.mid} value={state.eq[1]} onChange={value => deck.equalizer(1, value)} />
         <EqSlider label={s.high} value={state.eq[2]} onChange={value => deck.equalizer(2, value)} />
-        <label className="col-span-2 text-[10px] text-zinc-400 lg:col-span-1"><span className="flex justify-between">{s.filter} · {Math.round(state.filter * 100)} <button type="button" className="text-sky-300 hover:text-white" onClick={() => deck.filter(0)}>{s.reset}</button></span>
+        <label className="text-[10px] text-zinc-400"><span className="flex justify-between">{s.filter} · {Math.round(state.filter * 100)} <button type="button" className="text-sky-300 hover:text-white" onClick={() => deck.filter(0)}>{s.reset}</button></span>
           <input className={slider} type="range" min="-1" max="1" step="0.01" value={state.filter}
             onChange={event => deck.filter(Number(event.target.value))} onDoubleClick={() => deck.filter(0)} aria-label={s.filterOf(side)} />
         </label>
@@ -330,7 +353,7 @@ const DjDeckPanel: React.FC<{
         </label>
       </div>
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 lg:mt-1 lg:[&>button]:min-h-[var(--transport-height)]">
         <span className="mr-1 text-[10px] font-semibold text-zinc-500">{s.hotCues}</span>
         {state.hotCues.map((time, cue) => (
           <button key={cue} type="button" disabled={!state.song}
@@ -343,17 +366,21 @@ const DjDeckPanel: React.FC<{
         ))}
         <span className="ml-auto text-[10px] text-zinc-500">{s.shiftToSet}</span>
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
+      <div className="mt-2 flex flex-wrap items-center gap-2 lg:mt-1 lg:[&>button]:min-h-[var(--transport-height)]">
         <span className="text-[10px] font-semibold text-zinc-500">{s.loop}</span>
         <button className={button} type="button" disabled={!state.song} onClick={() => deck.setLoopIn()}>{s.loopIn} {TIME(state.loopIn)}</button>
         <button className={button} type="button" disabled={!state.song} onClick={() => deck.setLoopOut()}>{s.loopOut} {TIME(state.loopOut)}</button>
         <button className={`${button} ${state.looping ? 'border-fuchsia-500 bg-fuchsia-500/20' : ''}`} type="button"
           disabled={!state.song} onClick={() => deck.toggleLoop()}><Repeat size={13} className="inline" /> {state.looping ? s.on : s.off}</button>
+        {state.song && <button className="ml-auto text-xs text-zinc-400 underline hover:text-white" type="button" onClick={() => onSelect(state.song!)}>{s.trackDetails}</button>}
       </div>
-      <DjStemControls deck={deck} side={side} separation={separation} installing={installingEngine}
-        actionBusy={actionBusy} error={stemError} onInstall={onInstall} onSeparate={engine => onSeparate(index, engine)} onCancel={onCancel} />
+      <div className={`[&>div]:mt-1 [&>div]:p-1 [&_button]:px-1.5 [&_[role=group]]:flex-wrap [&_[role=group]>div]:min-w-[120px]
+        lg:[&>div>div:first-child]:mb-1 lg:[&>div>.border-t]:mt-1 lg:[&>div>.border-t]:gap-1 lg:[&>div>.border-t]:pt-1
+        ${state.stems.length > 0 ? 'lg:max-h-[var(--stem-panel-max-height)] lg:overflow-y-auto lg:overscroll-contain lg:[&>div>.grid]:gap-1' : ''}`}>
+        <DjStemControls deck={deck} side={side} separation={separation} installing={installingEngine}
+          actionBusy={actionBusy} error={stemError} onInstall={onInstall} onSeparate={engine => onSeparate(index, engine)} onCancel={onCancel} />
+      </div>
       {state.error && <p role="alert" className="mt-2 rounded-md bg-rose-500/10 p-2 text-xs text-rose-300">{state.error}</p>}
-      {state.song && <button className="mt-2 text-xs text-zinc-400 underline hover:text-white" type="button" onClick={() => onSelect(state.song!)}>{s.trackDetails}</button>}
     </section>
   );
 };
@@ -371,6 +398,9 @@ export const DjMode: React.FC<{
   const s = useDj();
   const [revision, setRevision] = useState(0);
   const [mixer, setMixer] = useState<DjMixer | null>(null);
+  const [libraryOpen, setLibraryOpen] = useState(true);
+  const workspace = useRef<HTMLDivElement>(null);
+  const libraryScrollTop = useRef<number | null>(null);
   const [source, setSource] = useState<BrowserSource>('all');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Song | null>(initialSong);
@@ -386,17 +416,17 @@ export const DjMode: React.FC<{
   const [statusError, setStatusError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{ action: SeparationAction; detail: string } | null>(null);
   const [replaceAsk, setReplaceAsk] = useState<Extract<SeparationAction, { kind: 'separate' }> | null>(null);
-  const [stemLoadErrors, setStemLoadErrors] = useState<Partial<Record<DeckIndex, { songId: string; detail: string } | null>>>({});
+  const [stemLoadErrors, setStemLoadErrors] = useState<Partial<Record<DeckIndex, StemLoadError | null>>>({});
   const pendingMix = useRef<Blob | null>(null);
   const finishing = useRef(false);
   const separationBusyRef = useRef(false);
   const installingRef = useRef<DjSeparationEngine | null>(null);
-  const completedRun = useRef('');
+  const observedRun = useRef('');
   const startedHere = useRef<{ songId: string; engine: DjSeparationEngine } | null>(null);
   const statusRequest = useRef(0);
-  const stemLoadRequests = useRef([0, 0]);
+  const stemLoads = useRef<Partial<Record<DeckIndex, StemLoad>>>({});
   const nativeStemChecks = useRef<Partial<Record<DeckIndex, AbortController>>>({});
-  const entry = useRef<{ load: DjLoad | null; resume?: DjDeckResume } | null>(null);
+  const entry = useRef<DjEntry | null>(null);
   const temporaryStems = useRef([false, false]);
   const tick = useRef<() => void>(() => {});
   const leaveFromKeyboard = useRef<() => void>(() => {});
@@ -408,22 +438,75 @@ export const DjMode: React.FC<{
     latestLibrary.current = { library, libraryPlayable };
   }, [library, libraryPlayable]);
 
+  const toggleLibrary = () => {
+    if (libraryOpen && window.innerWidth < 1024 && workspace.current) {
+      libraryScrollTop.current = workspace.current.scrollTop;
+    }
+    setLibraryOpen(open => !open);
+  };
+
+  useLayoutEffect(() => {
+    if (!libraryOpen || libraryScrollTop.current === null) return;
+    if (window.innerWidth < 1024 && workspace.current) {
+      workspace.current.scrollTop = libraryScrollTop.current;
+    }
+    libraryScrollTop.current = null;
+  }, [libraryOpen]);
+
   const selectSong = (song: Song) => {
     ++selectionRevision.current;
     setSelected(song);
   };
 
-  const attachStems = useCallback(async (deck: DjDeck, index: DeckIndex, songId: string) => {
-    const request = ++stemLoadRequests.current[index];
+  const attachStems = useCallback(async function lookup(deck: DjDeck, index: DeckIndex, songId: string) {
+    const load: StemLoad = {};
+    stemLoads.current[index] = load;
+    const current = () => stemLoads.current[index] === load && deck.state.song?.id === songId;
     setStemLoadErrors(errors => errors[index] ? { ...errors, [index]: null } : errors);
     try {
       const names = await readDjNativeStems(songId);
-      if (stemLoadRequests.current[index] === request) deck.attachNativeStems(songId, names);
+      load.applyInitial = () => {
+        delete load.applyInitial;
+        void deck.attachNativeStems(songId, names);
+      };
     } catch (problem) {
-      if (stemLoadRequests.current[index] === request && deck.state.song?.id === songId) {
-        const detail = problem instanceof Error ? problem.message : String(problem);
-        setStemLoadErrors(errors => ({ ...errors, [index]: { songId, detail } }));
+      const detail = problem instanceof Error ? problem.message : String(problem);
+      const retry = () => { if (current() && !load.refresh) void lookup(deck, index, songId); };
+      load.applyInitial = () => {
+        if (!load.refresh) setStemLoadErrors(errors => ({ ...errors, [index]: { songId, detail, retry } }));
+      };
+    }
+    // A completed run has priority only if its files actually validate.
+    if (current() && (!load.refresh || load.refresh.failed)) load.applyInitial();
+  }, []);
+
+  const refreshDeckStems = useCallback(async function verify(
+    deck: DjDeck, index: DeckIndex, load: StemLoad, run: NonNullable<DjSeparationStatus['run']>,
+    activate: boolean,
+  ) {
+    const songId = run.song_id;
+    const request = { failed: false };
+    load.refresh = request;
+    const current = () => stemLoads.current[index] === load && load.refresh === request && deck.state.song?.id === songId;
+    setStemLoadErrors(errors => errors[index] ? { ...errors, [index]: null } : errors);
+    try {
+      const pending = deck.attachNativeStems(songId, run.stems, true, run.started_ms);
+      if (activate) deck.stemPreset('all', 'automatic');
+      const outcome = await pending;
+      if (!current()) return;
+      if (outcome === 'attached') {
+        stemLoads.current[index] = {};
+      } else if (outcome === 'stale') {
+        delete load.refresh;
+        load.applyInitial?.();
       }
+    } catch (problem) {
+      if (!current()) return;
+      request.failed = true;
+      load.applyInitial?.();
+      const detail = problem instanceof Error ? problem.message : String(problem);
+      const retry = () => { if (current()) void verify(deck, index, load, run, false); };
+      setStemLoadErrors(errors => ({ ...errors, [index]: { songId, detail, retry } }));
     }
   }, []);
 
@@ -443,16 +526,21 @@ export const DjMode: React.FC<{
     setUnavailableDecks(decks => decks[index] ? { ...decks, [index]: false } : decks);
     if (updateSelection) selectSong(song);
     if (stemOf(song) === null) void attachStems(deck, index, song.id);
-    else ++stemLoadRequests.current[index];
+    else delete stemLoads.current[index];
+  };
+
+  const identifyTrack = (songId: string) => {
+    const inLibrary = library.some(candidate => candidate.id === songId);
+    // The player identifies its temporary native stems as sourceId#stem.
+    const separator = songId.lastIndexOf('#');
+    const isNativeStem = !inLibrary && separator > 0 && separator < songId.length - 1;
+    return { inLibrary, separator, isNativeStem };
   };
 
   const requestDeckLoad = (target: DjMixer, index: DeckIndex, songId: string,
     { directSong, resume }: { directSong?: Song; resume?: DjDeckResume } = {},
   ) => {
-    const inLibrary = library.some(candidate => candidate.id === songId);
-    // The player identifies its temporary native stems as sourceId#stem.
-    const separator = songId.lastIndexOf('#');
-    const isNativeStem = !inLibrary && separator > 0 && separator < songId.length - 1;
+    const { inLibrary, separator, isNativeStem } = identifyTrack(songId);
     const song = libraryPlayable.find(candidate => candidate.id === songId)
       ?? (!inLibrary && !isNativeStem ? directSong : undefined);
     if (song) {
@@ -509,14 +597,16 @@ export const DjMode: React.FC<{
       });
   };
 
-  const applyDjLoad = useEffectEvent((target: DjMixer, request: DjLoad | null, resume?: DjDeckResume) => {
-    if (!request) {
-      if (initialSong?.audioUrl) loadDeck(target, 0, initialSong, library);
+  const applyDjLoad = useEffectEvent((target: DjMixer, { load, A, B }: DjEntry) => {
+    if (!load && !A && !B) {
+      if (initialSong?.audioUrl) {
+        loadDeck(target, 0, initialSong, library, { nativeStem: identifyTrack(initialSong.id).isNativeStem });
+      }
       return;
     }
-    const index = request.deck === 'A' ? 0 : 1;
-    requestDeckLoad(target, index, request.songId);
-    if (resume) requestDeckLoad(target, index === 0 ? 1 : 0, resume.songId, { resume });
+    if (load) requestDeckLoad(target, load.deck === 'A' ? 0 : 1, load.songId);
+    if (A && load?.deck !== 'A') requestDeckLoad(target, 0, A.songId, { resume: A });
+    if (B && load?.deck !== 'B') requestDeckLoad(target, 1, B.songId, { resume: B });
   });
 
   useEffect(() => {
@@ -525,16 +615,12 @@ export const DjMode: React.FC<{
     // StrictMode replays setup: both mixers must see the same menu request and
     // the same snapshot, including an ordinary entry with no menu request.
     if (!entry.current) {
-      const load = takeDjLoad() ?? null;
-      entry.current = { load, resume: load ? previousDjDeck(load.deck === 'A' ? 'B' : 'A') : undefined };
+      entry.current = { load: takeDjLoad(), A: previousDjDeck('A'), B: previousDjDeck('B') };
     }
-    let hasMenuRequest = entry.current.load !== null;
-    applyDjLoad(created, entry.current.load, entry.current.resume);
+    applyDjLoad(created, entry.current);
     const unsubscribeLoad = onDjLoad(() => {
-      const request = takeDjLoad();
-      if (!request) return;
-      hasMenuRequest = true;
-      applyDjLoad(created, request);
+      const load = takeDjLoad();
+      if (load) applyDjLoad(created, { load });
     });
     const unsubscribeMode = onDjMode(active => {
       if (active) return;
@@ -544,15 +630,14 @@ export const DjMode: React.FC<{
         return { songId: song.id, seconds: Number.isFinite(time) ? Math.max(time, 0) : 0, nativeStem: temporaryStems.current[index] };
       };
       // Capture on a real exit, not the setup/cleanup replay in StrictMode.
-      rememberDjDecks(hasMenuRequest ? { A: snapshot(0), B: snapshot(1) } : {});
+      rememberDjDecks({ A: snapshot(0), B: snapshot(1) });
     });
     return () => {
       unsubscribeLoad();
       unsubscribeMode();
       nativeStemChecks.current[0]?.abort();
       nativeStemChecks.current[1]?.abort();
-      ++stemLoadRequests.current[0];
-      ++stemLoadRequests.current[1];
+      stemLoads.current = {};
       created.dispose();
     };
   }, []);
@@ -590,17 +675,16 @@ export const DjMode: React.FC<{
       const run = status.run;
       if (run?.done && !run.error && !run.code && run.stems?.length) {
         const signature = run.song_id + ':' + run.started_ms;
-        if (completedRun.current !== signature) {
+        if (observedRun.current !== signature) {
+          observedRun.current = signature;
+          const activate = startedHere.current?.songId === run.song_id;
+          startedHere.current = null;
           for (const index of [0, 1] as const) {
             const deck = mixer.decks[index];
-            if (deck.state.song?.id !== run.song_id) continue;
-            deck.attachNativeStems(run.song_id, run.stems, true);
-            ++stemLoadRequests.current[index];
-            setStemLoadErrors(errors => errors[index] ? { ...errors, [index]: null } : errors);
-            if (startedHere.current?.songId === run.song_id) deck.stemPreset('all');
+            const load = stemLoads.current[index];
+            if (!load || deck.state.song?.id !== run.song_id) continue;
+            void refreshDeckStems(deck, index, load, run, activate);
           }
-          completedRun.current = signature;
-          startedHere.current = null;
           window.dispatchEvent(new Event('yue:library-changed'));
         }
       }
@@ -610,7 +694,7 @@ export const DjMode: React.FC<{
         setStatusError(problem instanceof Error ? problem.message : String(problem));
       }
     }
-  }, [mixer, s.engineDownloadFailed]);
+  }, [mixer, refreshDeckStems, s.engineDownloadFailed]);
 
   useEffect(() => {
     if (!mixer) return;
@@ -729,7 +813,7 @@ export const DjMode: React.FC<{
     }
     const loadError = stemLoadErrors[index];
     if (loadError?.songId === songId) {
-      return { detail: loadError.detail, retry: () => { void attachStems(deck, index, songId); } };
+      return loadError;
     }
     if (statusError && index === firstLoaded) {
       return { detail: statusError, retry: () => { void refreshSeparation(); } };
@@ -821,10 +905,14 @@ export const DjMode: React.FC<{
     <div className="dark fixed inset-0 z-80 flex flex-col overflow-hidden bg-[#0b0c10] text-zinc-200" data-testid="dj-mode">
       <div className="contents" inert={exitPrompt}>
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#17181d] px-4 py-2">
-        <div className="flex items-center gap-3"><div className="rounded bg-red-600 px-2 py-1 text-base font-black italic text-white">YuE2 DJ</div>
+        <div className="flex min-w-0 flex-wrap items-center gap-3 [overflow-wrap:anywhere]"><div className="rounded bg-red-600 px-2 py-1 text-base font-black italic text-white">YuE2 DJ</div>
           <span className="text-xs text-zinc-400">{s.subtitle}</span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
+          <button type="button" className={`${button} flex items-center gap-2`}
+            aria-expanded={libraryOpen} aria-controls="dj-library" onClick={toggleLibrary}>
+            <FolderOpen size={15} aria-hidden /> {s.myLibrary}
+          </button>
           <button type="button" className={`${button} flex items-center gap-2 ${mixer?.recording ? 'border-red-400 bg-red-500/20 text-red-300' : ''}`}
             onClick={() => void record()} disabled={!mixer}><Circle size={13} fill={mixer?.recording ? 'currentColor' : 'none'} />{mixer?.recording ? s.stopAndSave : pendingMix.current ? s.saveRecording : s.recordMix}</button>
           <button className={`${button} flex items-center gap-1.5`} type="button" onClick={leave}><X size={16} /> {s.backToStudio}</button>
@@ -844,27 +932,23 @@ export const DjMode: React.FC<{
         </Dialog>
       )}
       {error && <p role="alert" className="bg-rose-900/30 px-4 py-1.5 text-xs text-rose-200">{error}</p>}
-      {statusError && !mixer?.decks.some(deck => deck.state.song) && <div className="px-4 py-1.5">
-        <ErrorNote compact text={s.separationFailed} detail={statusError}
-          action={{ label: s.retry, run: () => { void refreshSeparation(); } }} />
-      </div>}
-      <div className="min-h-0 flex-1 overflow-y-auto lg:overflow-hidden">
+      <div ref={workspace} className="min-h-0 flex-1 overflow-y-auto lg:overflow-hidden">
         {mixer ? (
-          <div className="mx-auto flex max-w-[2200px] flex-col gap-2 px-3 py-2 lg:h-full lg:min-h-0">
-            <DjDeckRack>
+          <div className="mx-auto flex max-w-[2200px] flex-col gap-2 px-3 py-2 lg:h-full lg:min-h-0 lg:gap-1 lg:py-1">
+            <DjDeckRack libraryOpen={libraryOpen}>
               <DjDeckPanel mixer={mixer} index={0} library={libraryPlayable} onSelect={selectSong} onLoad={load} onTap={tap}
                 separation={separation} installingEngine={installingEngine} actionBusy={separationBusy} stemError={stemErrorFor(0)}
-                requestedTrackUnavailable={unavailableDecks[0]}
+                libraryOpen={libraryOpen} requestedTrackUnavailable={unavailableDecks[0]}
                 onInstall={install} onSeparate={separate} onCancel={cancel} />
-              <div className="flex w-24 shrink-0 flex-col items-center justify-center gap-5 rounded-xl border border-white/10 bg-zinc-900 px-2">
+              <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-center gap-5 rounded-xl border border-white/10 bg-zinc-900 p-2 md:max-lg:order-last md:max-lg:col-span-2 lg:w-20 lg:flex-col lg:flex-nowrap lg:px-1 lg:py-0 lg:[&>button]:px-1">
                 <Headphones className="text-zinc-400" size={24} aria-hidden />
                 <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">{s.mix}</span>
-                <div className="h-32 w-1 rounded-full bg-linear-to-b from-blue-500 via-fuchsia-500 to-rose-500" aria-hidden />
+                <div className="h-1 w-24 rounded-full bg-linear-to-r from-blue-500 via-fuchsia-500 to-rose-500 lg:h-32 lg:w-1 lg:bg-linear-to-b" aria-hidden />
                 <button type="button" className={button} onClick={() => mixer.setCrossfade(0.5)}>{s.center}</button>
               </div>
               <DjDeckPanel mixer={mixer} index={1} library={libraryPlayable} onSelect={selectSong} onLoad={load} onTap={tap}
                 separation={separation} installingEngine={installingEngine} actionBusy={separationBusy} stemError={stemErrorFor(1)}
-                requestedTrackUnavailable={unavailableDecks[1]}
+                libraryOpen={libraryOpen} requestedTrackUnavailable={unavailableDecks[1]}
                 onInstall={install} onSeparate={separate} onCancel={cancel} />
             </DjDeckRack>
             <div className="flex shrink-0 flex-wrap items-center justify-center gap-3 rounded-lg border border-white/10 bg-[#202126] px-3 py-1.5">
@@ -877,7 +961,8 @@ export const DjMode: React.FC<{
               <span className="font-black text-rose-400">B</span>
               <span className="text-xs text-zinc-400">{Math.round((1 - mixer.getCrossfade()) * 100)}% / {Math.round(mixer.getCrossfade() * 100)}%</span>
             </div>
-            <div className="grid min-h-[300px] grid-cols-1 gap-2 lg:min-h-[min(180px,24vh)] lg:flex-1 lg:grid-cols-[185px_minmax(0,1fr)_245px] [&>*]:lg:min-h-0">
+            <div id="dj-library" hidden={!libraryOpen} inert={!libraryOpen}
+              className={libraryOpen ? 'grid min-h-[300px] grid-cols-1 gap-2 lg:min-h-[min(180px,20vh)] lg:flex-1 lg:grid-cols-[185px_minmax(0,1fr)_245px] [&>*]:lg:min-h-0' : 'hidden'}>
               <nav className="min-h-0 overflow-y-auto rounded-xl border border-white/10 bg-[#17181d] p-2" aria-label={s.folders}>
                 <div className="mb-2 flex items-center gap-2 px-2 text-xs font-bold text-white"><FolderOpen size={14} /> {s.myLibrary}</div>
                 {navigateButton('all', s.allSongs, libraryPlayable.filter(song => stemOf(song) === null).length)}

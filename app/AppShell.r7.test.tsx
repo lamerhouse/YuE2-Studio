@@ -11,10 +11,19 @@ import { toolsPageStrings } from './i18n/toolsPage';
 import { translations } from './i18n/translations';
 import { mapNativeLibrarySong } from './services/nativeLibrary';
 import { librarySongsNow, queryClient } from './services/studioQueries';
-import type { NativeLibrarySong } from './types';
+import type { NativeLibrarySong, YueRequest } from './types';
+import { recipeText } from './i18n/musicRecipes';
 
 vi.mock('./components/NewsPage', () => ({ NewsPage: () => null }));
-vi.mock('./components/CreatePanel', () => ({ CreatePanel: () => null }));
+let showFlashCreate = false;
+const flashRequest: YueRequest = {
+  style: 'funk', lyrics: 'Sunrise', parameters: { stream: true },
+  music_source: { kind: 'native', engine: 'hotstep', model: 'ace-flash' },
+};
+vi.mock('./components/CreatePanel', () => ({
+  CreatePanel: ({ onGenerateFlashStream }: { onGenerateFlashStream: (request: YueRequest) => void }) =>
+    showFlashCreate ? <button onClick={() => onGenerateFlashStream(flashRequest)}>Create Flash</button> : null,
+}));
 vi.mock('./components/AudioWaveform', () => ({ AudioWaveform: () => null }));
 
 const track: NativeLibrarySong = {
@@ -43,6 +52,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  showFlashCreate = false;
   act(() => root.unmount());
   host.remove();
   queryClient.clear();
@@ -57,7 +67,7 @@ const renderStudio = () => act(async () => {
   root.render(<AuthProvider><ResponsiveProvider><App /></ResponsiveProvider></AuthProvider>);
 });
 
-function studioRequests(reply: (url: string, init?: RequestInit) => Response | undefined) {
+function studioRequests(reply: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined) {
   const request = vi.fn(async (url: string, init?: RequestInit) => {
     const response = reply(url, init);
     if (response) return response;
@@ -86,6 +96,207 @@ const showResult = () => act(async () => {
 });
 
 describe('r7 app shell', () => {
+  async function flashStudio(path: '/create' | '/library') {
+    showFlashCreate = true;
+    window.history.replaceState({}, '', path);
+    const elements: HTMLAudioElement[] = [];
+    vi.stubGlobal('Audio', class {
+      constructor() {
+        const audio = document.createElement('audio');
+        // Keep media readiness under test control: the DOM shim emits canplay on src assignment.
+        let source = '';
+        vi.spyOn(audio, 'src', 'set').mockImplementation(value => { source = new URL(value, document.baseURI).href; });
+        vi.spyOn(audio, 'src', 'get').mockImplementation(() => source);
+        const removeAttribute = audio.removeAttribute.bind(audio);
+        vi.spyOn(audio, 'removeAttribute').mockImplementation(name => {
+          if (name === 'src') source = '';
+          else removeAttribute(name);
+        });
+        let paused = true;
+        vi.spyOn(audio, 'paused', 'get').mockImplementation(() => paused);
+        vi.spyOn(audio, 'load').mockImplementation(() => {});
+        vi.spyOn(audio, 'play').mockImplementation(async () => {
+          paused = false;
+          audio.dispatchEvent(new Event('play'));
+        });
+        vi.spyOn(audio, 'pause').mockImplementation(() => {
+          paused = true;
+          audio.dispatchEvent(new Event('pause'));
+        });
+        elements.push(audio);
+        return audio;
+      }
+    });
+    const job = { ...flashRequest, id: 'flash-new', submitted_at: Date.now(), engine_id: 'hotstep',
+      status: 'running', generation_settings: { recipe: { family: 'ace_music' }, parameters: flashRequest.parameters } };
+    const other = { ...job, id: 'restored' };
+    const request = studioRequests((url, init) => {
+      if (url === '/v1/library/songs') return Response.json([track]);
+      if (url === '/v1/music/jobs') return init?.method === 'POST'
+        ? Response.json({ ...job, status: 'queued' }) : Response.json([other]);
+    });
+    await renderStudio();
+    await act(async () => vi.waitFor(() => expect(librarySongsNow()?.[0]?.id).toBe(track.id)));
+    const submit = async () => {
+      await click('button', 'Create Flash');
+      const posts = request.mock.calls.filter(([url, init]) => url === '/v1/music/jobs' && init?.method === 'POST');
+      expect(posts).toHaveLength(1);
+      expect(JSON.parse(String(posts[0][1]?.body))).toEqual({ ...flashRequest, client_ref: expect.any(String) });
+      expect(elements).toHaveLength(1);
+    };
+    const running = () => act(async () => {
+      queryClient.setQueryData(['music', 'jobs'], [other, job]);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    return { elements, submit, running };
+  }
+
+  it('plays only the matching Flash preview and keeps Space and close off the library player', async () => {
+    const { elements, submit, running } = await flashStudio('/create');
+    await submit();
+    await running();
+    expect(elements).toHaveLength(2);
+    const [main, preview] = elements;
+    expect(new URL(preview.src).pathname).toBe('/v1/music/jobs/flash-new/preview');
+    expect(preview.play).not.toHaveBeenCalled();
+    const ready = () => act(async () => { preview.dispatchEvent(new Event('canplay')); });
+    await ready();
+    const bar = () => host.querySelector(`div[title="${recipeText.en.listen}"]`)!.parentElement!.parentElement!;
+    const control = (label: string) => bar().querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    await act(async () => control(en.pause).click());
+    await ready();
+    expect(preview.paused).toBe(true);
+    const space = (target: Element, prevented = false) => act(async () => {
+      const event = new KeyboardEvent('keydown', { code: 'Space', bubbles: true, cancelable: true });
+      if (prevented) event.preventDefault();
+      target.dispatchEvent(event);
+    });
+    await space(control(en.play));
+    await space(document.body, true);
+    expect(preview.play).toHaveBeenCalledOnce();
+    await space(document.body);
+    expect(preview.play).toHaveBeenCalledTimes(2);
+    expect(preview.paused).toBe(false);
+    await act(async () => control(en.close).click());
+    expect(preview.src).toBe('');
+    await ready();
+    expect(preview.play).toHaveBeenCalledTimes(2);
+    expect(main.play).not.toHaveBeenCalled();
+  });
+
+  it('does not arm Flash during library playback even if the track ends before running', async () => {
+    const previousRepeat = localStorage.getItem('player.repeat');
+    try {
+      localStorage.setItem('player.repeat', 'stop');
+      const { elements, submit, running } = await flashStudio('/library');
+      const start = `button[aria-label="${en.play}: ${track.title}"]`;
+      await act(async () => vi.waitFor(() => expect(host.querySelector(start)).not.toBeNull()));
+      await click(start);
+      await click(`aside nav button[title="${en.create}"]`);
+      const [main] = elements;
+      expect(main.play).toHaveBeenCalledOnce();
+      await submit();
+      expect(main.paused).toBe(false);
+      await act(async () => {
+        main.pause();
+        main.dispatchEvent(new Event('ended'));
+      });
+      expect(main.paused).toBe(true);
+      expect(main.play).toHaveBeenCalledOnce();
+      await running();
+      expect(elements).toHaveLength(1);
+      expect(main.play).toHaveBeenCalledOnce();
+      expect(new URL(main.src).pathname).toBe(`/v1/library/media/${track.id}`);
+    } finally {
+      if (previousRepeat === null) localStorage.removeItem('player.repeat');
+      else localStorage.setItem('player.repeat', previousRepeat);
+    }
+  });
+
+  it('shows the community library label in the studio navigation', async () => {
+    window.history.replaceState({}, '', '/library');
+    const library = 'My recording collection';
+    studioRequests((url, init) => {
+      if (url === '/v1/locales/en' && (!init?.method || init.method === 'GET')) {
+        return Response.json({ language: 'en', strings: { library } });
+      }
+    });
+    await renderStudio();
+    expect(host.querySelector('aside nav')?.textContent).toContain(library);
+  });
+
+  it('shows the offline screen without a second alert from background vocal replacement jobs', async () => {
+    window.history.replaceState({}, '', '/create');
+    const request = studioRequests(url => {
+      if (url === '/setup/status' || url === '/v1/rvc/quick') throw new TypeError('Failed to fetch');
+      return undefined;
+    });
+    await renderStudio();
+    await vi.waitFor(() => expect(host.textContent).toContain(en.studioOfflineTitle));
+    expect(request).toHaveBeenCalledWith('/v1/rvc/quick', expect.anything());
+    expect(host.textContent).not.toContain('Could not read the jobs');
+  });
+
+  it('likes and rates the displayed selection before playback and prioritizes the playing track over details', async () => {
+    window.history.replaceState({}, '', '/library');
+    const liked = { ...track, metadata: { liked: true, liked_at: '10' } };
+    const playing = { ...liked, id: 'playing', title: 'Playing track', metadata: { ...liked.metadata, rating: 2 } };
+    const audio = new Audio();
+    const load = vi.spyOn(audio, 'load').mockImplementation(() => undefined);
+    const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    vi.spyOn(audio, 'pause').mockImplementation(() => undefined);
+    vi.stubGlobal('Audio', class { constructor() { return audio; } });
+    const request = studioRequests(url => {
+      if (url === '/v1/library/songs') return Response.json([track, playing]);
+      if (url === `/v1/library/songs/${track.id}/liked`) return Response.json(liked);
+      if (url === `/v1/library/songs/${track.id}/rating`) return Response.json({ ...liked, metadata: { ...liked.metadata, rating: 4 } });
+      if (url === `/v1/library/songs/${playing.id}/rating`) return Response.json({ ...playing, metadata: { ...playing.metadata, rating: 5 } });
+    });
+    await renderStudio();
+    // The hidden Create view can render the same songs before the active Library view.
+    const library = `main[aria-label="${en.library}"] > div:last-child`;
+    const details = `${library} [data-mcp-context^="song ${track.id}:"] button[aria-label="${en.songDetails}"]`;
+    const expand = `button[aria-label="${en.expandPlayer}"]`;
+    await act(async () => vi.waitFor(() => expect(host.querySelector(details)).not.toBeNull()));
+    expect(host.querySelector(expand)).toBeNull();
+    await click(details);
+    expect(host.querySelector(details)?.getAttribute('aria-pressed')).toBe('true');
+
+    const player = host.querySelector(expand)!.parentElement!.parentElement!;
+    const heart = () => player.querySelector<HTMLButtonElement>(`button[aria-label^="${en.like}"]`)!;
+    const rate = async (level: number) => {
+      await act(async () => heart().click());
+      const item = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+        .find(button => button.textContent === en.ratingLevel.replace('{n}', String(level)));
+      expect(item).toBeDefined();
+      await act(async () => item!.click());
+    };
+
+    expect(player.querySelector('h4')?.textContent).toBe(track.title);
+    await act(async () => heart().click());
+    await act(async () => vi.waitFor(() => expect(heart().getAttribute('aria-haspopup')).toBe('menu')));
+    await rate(4);
+    await act(async () => vi.waitFor(() => expect(heart().textContent).toBe('4')));
+    expect(load).not.toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
+
+    await click(details);
+    expect(host.querySelector(details)?.getAttribute('aria-pressed')).toBe('false');
+    await click(`${library} button[aria-label="${en.play}: ${playing.title}"]`);
+    await click(details);
+    expect(host.querySelector(details)?.getAttribute('aria-pressed')).toBe('true');
+    expect(player.querySelector('h4')?.textContent).toBe(playing.title);
+    expect(heart().textContent).toBe('2');
+    await rate(5);
+    expect(play).toHaveBeenCalledOnce();
+    expect(request.mock.calls.filter(([url]) => /\/(liked|rating)$/.test(url))
+      .map(([url, init]) => [init?.method, url, JSON.parse(String(init?.body))])).toEqual([
+      ['PUT', `/v1/library/songs/${track.id}/liked`, { liked: true }],
+      ['PUT', `/v1/library/songs/${track.id}/rating`, { rating: 4 }],
+      ['PUT', `/v1/library/songs/${playing.id}/rating`, { rating: 5 }],
+    ]);
+  });
+
   it('retries the failed Like with the same payload after a new rating likes the track', async () => {
     const rated = { ...track, metadata: { liked: true, rating: 4, liked_at: '10' } };
     const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
@@ -131,8 +342,8 @@ describe('r7 app shell', () => {
     });
     await renderStudio();
     expect(host.querySelector(`main[aria-label="${title}"]`)).not.toBeNull();
-    const engines = `aside nav button[title="${enginePageStrings.en[0]}"][aria-label]`;
-    await act(async () => vi.waitFor(() => expect(host.querySelector(engines)).not.toBeNull()));
+    const engines = `aside nav button[title="${enginePageStrings.en[0]}"][aria-label^="${enginePageStrings.en[0]} · "]`;
+    await vi.waitFor(() => expect(host.querySelector(engines)).not.toBeNull());
     await click(engines);
 
     const update = `main[aria-label="${en.updateTitle}"]`;
@@ -222,6 +433,143 @@ describe('r7 app shell', () => {
     expect(window.location.pathname).toBe('/tools');
     expect(window.history.state).toEqual({});
     expect(host.querySelector(`main[aria-label="${midiEditorTitle}"]`)).not.toBeNull();
+  });
+
+  async function playOriginal(head: (signal: AbortSignal) => Promise<Response>, nextAudio = true) {
+    window.history.replaceState({}, '', '/library');
+    const fresh = { ...track, audio_path: 'fresh.flac', updated_at: '123' };
+    const next = { ...track, id: 'next', title: 'Next track', audio_path: nextAudio ? track.audio_path : null };
+    const audio = new Audio();
+    const load = vi.spyOn(audio, 'load').mockImplementation(() => { audio.currentTime = 0; });
+    const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    vi.spyOn(audio, 'pause').mockImplementation(() => undefined);
+    vi.stubGlobal('Audio', class { constructor() { return audio; } });
+    vi.stubGlobal('MediaError', { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
+    const error = vi.spyOn(audio, 'error', 'get').mockReturnValue({ code: 2 } as MediaError);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const request = studioRequests((url, init) => {
+      if (url === '/v1/library/songs') return Response.json([fresh, next]);
+      if (init?.method === 'HEAD') return head(init.signal!);
+    });
+    await renderStudio();
+    const start = `button[aria-label="${en.play}: ${track.title}"]`;
+    await act(async () => vi.waitFor(() => expect(host.querySelector(start)).not.toBeNull()));
+    await click(start);
+    const fail = () => act(async () => { audio.dispatchEvent(new Event('error')); });
+    const heads = () => request.mock.calls.filter(([, init]) => init?.method === 'HEAD');
+    return { audio, play, load, error, fail, heads, next, start };
+  }
+
+  it('reloads an available original once and resumes the seek at the selected speed', async () => {
+    const { audio, play, load, fail, heads, start } = await playOriginal(async () => new Response(null));
+    const source = audio.src;
+    audio.currentTime = 42;
+    audio.playbackRate = 1.25;
+    await fail();
+    expect(heads()).toEqual([[source, expect.objectContaining({ cache: 'no-store', method: 'HEAD' })]]);
+    const retry = new URL(audio.src);
+    expect(retry.searchParams.get('audioVersion')).toBe('original');
+    expect(retry.searchParams.get('v')).toBeTruthy();
+    expect(retry.searchParams.get('v')).not.toBe(new URL(source).searchParams.get('v'));
+    retry.searchParams.set('v', '123');
+    expect(retry.href).toBe(source);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(audio.playbackRate).toBe(1.25);
+    expect(audio.defaultPlaybackRate).toBe(1.25);
+    expect(audio.currentTime).toBe(0);
+    vi.spyOn(audio, 'seekable', 'get').mockReturnValue({ length: 1 } as TimeRanges);
+    await act(async () => { audio.dispatchEvent(new Event('canplay')); });
+    expect(audio.currentTime).toBe(42);
+    await fail();
+    expect(heads()).toHaveLength(1);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain(en.unableToPlay);
+    expect(host.textContent).not.toContain(en.songNotAvailable);
+    expect(host.querySelector(start)).not.toBeNull();
+  });
+
+  it('recovers without AbortSignal.any or AbortSignal.timeout', async () => {
+    const { fail, load, play } = await playOriginal(async () => new Response(null));
+    vi.stubGlobal('AbortSignal', new Proxy(AbortSignal, {
+      get: (target, key) => key === 'any' || key === 'timeout' ? undefined : Reflect.get(target, key),
+    }));
+    await fail();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(play).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts a stalled HEAD after five seconds without declaring the song missing', async () => {
+    const { fail, heads, load } = await playOriginal(signal => new Promise<Response>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await fail();
+      const signal = heads()[0][1]?.signal;
+      await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
+      expect(signal?.aborted).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(signal?.aborted).toBe(true);
+      expect(load).toHaveBeenCalledOnce();
+      expect(host.textContent).toContain(en.unableToPlay);
+      expect(host.textContent).not.toContain(en.songNotAvailable);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([404, 503])('reports an original as missing only for a confirmed 404 (HEAD %i)', async status => {
+    const { error, fail, load, heads } = await playOriginal(async () => new Response(null, { status }));
+    error.mockReturnValue({ code: 4 } as MediaError);
+    await fail();
+    await fail();
+    expect(heads()).toHaveLength(1);
+    expect(load).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain(status === 404 ? en.songNotAvailable : en.unableToPlay);
+    expect(host.textContent).not.toContain(status === 404 ? en.unableToPlay : en.songNotAvailable);
+  });
+
+  it.each(['pause', 'switch', 'switch without audio'])('respects %s while checking the original', async action => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const { audio, play, load, fail, heads, next } = await playOriginal(() => pending, action !== 'switch without audio');
+    await fail();
+    await fail();
+    expect(heads()).toHaveLength(1);
+    if (action === 'pause') await click(`button[aria-label="${en.pause}: ${track.title}"]`);
+    else await click(`button[aria-label="${en.play}: ${next.title}"]`);
+    await act(async () => finish(new Response(null)));
+    expect(play).toHaveBeenCalledTimes(action === 'switch' ? 2 : 1);
+    if (action !== 'pause') expect(heads()[0][1]?.signal?.aborted).toBe(true);
+    if (action === 'switch without audio') expect(load).toHaveBeenCalledOnce();
+    if (action === 'switch') {
+      expect(new URL(audio.src).pathname).toBe(`/v1/library/media/${next.id}`);
+    }
+  });
+
+  it.each([true, false])('drops the recovery seek when leaving and returning before canplay (next audio: %s)', async nextAudio => {
+    const { audio, fail, load, next, start } = await playOriginal(async () => new Response(null), nextAudio);
+    audio.currentTime = 42;
+    await fail();
+    expect(load).toHaveBeenCalledTimes(2);
+
+    await click(`button[aria-label="${en.play}: ${next.title}"]`);
+    await click(start);
+    expect(load).toHaveBeenCalledTimes(nextAudio ? 4 : 3);
+    vi.spyOn(audio, 'seekable', 'get').mockReturnValue({ length: 1 } as TimeRanges);
+    await act(async () => { audio.dispatchEvent(new Event('canplay')); });
+    expect(audio.currentTime).toBe(0);
+  });
+
+  it('does not probe a matching media path on another origin', async () => {
+    const { audio, fail, heads, load } = await playOriginal(async () => new Response(null));
+    const source = new URL(audio.src);
+    source.hostname = 'external.invalid';
+    audio.src = source.href;
+    await fail();
+    expect(heads()).toHaveLength(0);
+    expect(load).toHaveBeenCalledOnce();
   });
 
   it.each(['original', 'another-take'])('re-reads a queued song after its version disappears and tries %s once', async version => {

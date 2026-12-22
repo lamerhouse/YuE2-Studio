@@ -1,6 +1,6 @@
 import type { Language } from './translations';
 
-export const useSavedScore: Record<Language, string> = {
+export const useSavedScore: Record<Language | 'sl', string> = {
   en: 'Use the saved score (ABC)',
   ru: 'Использовать сохранённую партитуру (ABC)',
   de: 'Gespeicherte Partitur verwenden (ABC)',
@@ -9,10 +9,54 @@ export const useSavedScore: Record<Language, string> = {
   ko: '저장된 악보 사용 (ABC)',
   pt: 'Usar a partitura salva (ABC)',
   hu: 'Mentett kotta használata (ABC)',
+  sl: 'Uporabi shranjeni notni zapis (ABC)',
   it: 'Usa lo spartito salvato (ABC)',
 };
 
-export const offlineAdapterHint: Record<Language, string> = {
+export const savedScoreStatus: Record<Language | 'sl', { off: string; on: string }> = {
+  en: {
+    off: 'The notes won’t be sent. Turn on the switch to use this melody.',
+    on: 'The score will be sent with the request.',
+  },
+  ru: {
+    off: 'Ноты не будут отправлены. Включите переключатель, чтобы использовать эту мелодию.',
+    on: 'Партитура будет отправлена вместе с запросом.',
+  },
+  de: {
+    off: 'Die Noten werden nicht gesendet. Aktiviere den Schalter, um diese Melodie zu verwenden.',
+    on: 'Die Partitur wird mit der Anfrage gesendet.',
+  },
+  ja: {
+    off: '楽譜は送信されません。このメロディーを使うにはスイッチをオンにしてください。',
+    on: '楽譜はリクエストと一緒に送信されます。',
+  },
+  zh: {
+    off: '不会发送乐谱。打开开关即可使用这段旋律。',
+    on: '乐谱将随请求一起发送。',
+  },
+  ko: {
+    off: '악보가 전송되지 않습니다. 이 멜로디를 사용하려면 스위치를 켜세요.',
+    on: '악보가 요청과 함께 전송됩니다.',
+  },
+  pt: {
+    off: 'As notas não serão enviadas. Ative a opção para usar esta melodia.',
+    on: 'A partitura será enviada com a solicitação.',
+  },
+  hu: {
+    off: 'A hangjegyeket nem küldjük el. A dallam használatához kapcsold be a kapcsolót.',
+    on: 'A kottát a kéréssel együtt küldjük el.',
+  },
+  sl: {
+    off: 'Note ne bodo poslane. Za uporabo te melodije vklopite stikalo.',
+    on: 'Notni zapis bo poslan skupaj z zahtevo.',
+  },
+  it: {
+    off: 'Le note non verranno inviate. Attiva l’interruttore per usare questa melodia.',
+    on: 'La partitura verrà inviata con la richiesta.',
+  },
+};
+
+export const offlineAdapterHint: Record<Language | 'sl', string> = {
   en: 'LoRA needs CUDA and the Flash tools under Training. Installing them does not start training.',
   ru: 'Для LoRA нужны CUDA и инструменты Flash из раздела «Обучение». Установка не запускает обучение.',
   de: 'LoRA benötigt CUDA und die Flash-Werkzeuge unter Training. Die Installation startet kein Training.',
@@ -21,7 +65,34 @@ export const offlineAdapterHint: Record<Language, string> = {
   ko: 'LoRA에는 CUDA와 학습 탭의 Flash 도구가 필요합니다. 설치해도 학습은 시작되지 않습니다.',
   pt: 'LoRA requer CUDA e as ferramentas Flash na seção Treinamento. A instalação não inicia o treinamento.',
   hu: 'A LoRA használatához CUDA és a Tanítás résznél található Flash eszközök szükségesek. A telepítés nem indítja el a tanítást.',
+  sl: 'LoRA potrebuje CUDA in orodja Flash pod Treniranje. Namestitev ne začne treniranja.',
   it: 'La LoRA richiede CUDA e gli strumenti Flash in Addestramento. Installarli non avvia l\'addestramento.',
+};
+
+export const hissReduction: Record<Language | 'sl', string> = {
+  en: 'Hiss reduction',
+  ru: 'Подавление шипения',
+  de: 'Rauschminderung',
+  ja: 'ヒスノイズ低減',
+  zh: '嘶声抑制',
+  ko: '히스 노이즈 감소',
+  pt: 'Redução de chiado',
+  hu: 'Sziszegéscsökkentés',
+  sl: 'Zmanjšanje šuma',
+  it: 'Riduzione del fruscio',
+};
+
+export const offlineHissHint: Record<Language | 'sl', string> = {
+  en: 'Hiss reduction is unavailable with LoRA.',
+  ru: 'С LoRA очистка шипения недоступна.',
+  zh: '使用 LoRA 时无法消除嘶声。',
+  ja: 'LoRA 使用時はヒスノイズを低減できません。',
+  ko: 'LoRA 사용 시 히스 노이즈를 줄일 수 없습니다.',
+  pt: 'A redução de chiado não está disponível com LoRA.',
+  hu: 'LoRA használatakor a sziszegéscsökkentés nem érhető el.',
+  de: 'Mit LoRA ist die Rauschminderung nicht verfügbar.',
+  sl: 'Z LoRA zmanjšanje šuma ni na voljo.',
+  it: 'Con la LoRA la riduzione del fruscio non è disponibile.',
 };
 
 type Text = {
@@ -39,7 +110,7 @@ type Text = {
   inputScore: string;
 };
 
-export const recipeText: Record<Language, Text> = {
+export const recipeText: Record<Language | 'sl', Text> = {
   en: {
     libraryScore: 'Score from the library',
     adapterFolder: 'Use only .safetensors LoRAs made for this exact model and runtime. Place them in:',
@@ -151,6 +222,20 @@ export const recipeText: Record<Language, Text> = {
     adapterSlot: { lm: 'LM (zeneszerzés)', dit: 'DiT (hangzás)' },
     replayStepsInvalid: 'A lépések számát egész számként add meg a megengedett tartományban.',
     listen: 'Hallgatás készítés közben',
+  },
+  sl: {
+    libraryScore: 'Notni zapis iz knjižnice',
+    adapterFolder: 'Za ta model in ta pogon uporabljajte le LoRA .safetensors. Postavite jih v to mapo:',
+    search: 'Iskanje LoRA',
+    presets: 'Prednastavitve',
+    inputScore: 'Izvirni notni zapis',
+    prompt: 'Opišite želeno glasbo.',
+    instrumental: 'Za instrumental pustite besedilo prazno.',
+    score: 'Podajte melodijo ali pustite notni zapis prazen za novo melodijo.',
+    noAdapter: 'Brez LoRA',
+    adapterSlot: { lm: 'LM (kompozicija)', dit: 'DiT (zvok)' },
+    replayStepsInvalid: 'Vnesite celo število korakov v dovoljenem obsegu.',
+    listen: 'Poslušaj med ustvarjanjem',
   },
   it: {
     libraryScore: 'Spartito dalla libreria',

@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MUSIC_CATALOGUE_CHANGED } from '../services/nativeMusicProfiles';
 import { OptionalGroup, SetupGate } from './SetupGate';
-import { WHERE_IT_RUNS } from './WhereItRuns';
+import { WHERE_IT_RUNS, WhereItRuns } from './WhereItRuns';
 import { SettingsModal } from './SettingsModal';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { engineUpdateTarget } from '../i18n/enginePage';
@@ -211,6 +211,229 @@ afterEach(() => {
   host?.remove();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe('separator on the models page', () => {
+  const capabilities = {
+    deformer_m: { ready: true, stems: ['vocals', 'drums', 'bass'] },
+    deformer_s: { ready: false, stems: ['vocals', 'bass'] },
+    bs_roformer_sw: { ready: true, stems: ['vocals', 'drums', 'bass', 'other', 'guitar', 'piano'] },
+  };
+  const settings = { engine: 'deformer_m', runtime: 'cpu', stems: ['bass'], overlap_seconds: 0, num_overlap: 4 };
+  const choice = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  const pick = async (label: string) => { await act(async () => choice(label)!.click()); };
+  const writes = (path: string) => calls.filter(call => call.url === '/v1/separation/' + path && call.init?.method)
+    .map(call => JSON.parse(String(call.init!.body)));
+
+  async function showSeparator(overrides: Record<string, unknown> = {}, legacySettings?: typeof settings) {
+    calls = [];
+    save = async () => response({});
+    readStatus = undefined;
+    status = {
+      settings, engines: capabilities,
+      assets: [
+        { id: 'htdemucs', kind: 'model', installed: true, bytes: 100 },
+        { id: 'deformer_m', kind: 'model', installed: true, bytes: 200 },
+      ],
+      set: { ready: true, bytes: 200, installed_bytes: 200, files: 1 },
+      ...overrides,
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url === '/setup/catalog') return response({ components: [], profiles: [] });
+      if (url === '/v1/separation/runtime') return readStatus ? readStatus() : response(structuredClone(status));
+      if (url === '/v1/separation/settings' && !init?.method && legacySettings) return response(legacySettings);
+      if (url === '/v1/separation/settings' && init?.method === 'PUT') {
+        const result = await save();
+        if (result.ok) status.settings = JSON.parse(String(init.body));
+        return result;
+      }
+      return response({});
+    }));
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => root.render(<SetupGate mode="settings" renderSettings={parts => parts.extras} />));
+    const panel = host.querySelector('details')!;
+    await act(async () => {
+      panel.open = true;
+      panel.dispatchEvent(new Event('toggle'));
+    });
+  }
+
+  it('describes the confirmed separator using all supported stems, not the saved subset', async () => {
+    await showSeparator();
+    const description = () => host.querySelector('details p')?.textContent;
+    expect(description()).toBe('DeFormer M is the larger of the two models. Stems: 3.');
+    await pick('DeFormer S');
+    expect(description()).toBe('DeFormer S is the smaller of the two models. Stems: 2.');
+    await pick('BS-RoFormer-SW');
+    expect(description()).toBe('BS-RoFormer-SW separates vocals and instruments. Stems: 6.');
+    await pick('HT-Demucs');
+    expect(description()).toBe('separationSectionHint');
+  });
+
+  it('keeps the original description when the supported stem list is empty', async () => {
+    await showSeparator({ engines: { deformer_m: { ready: true, stems: [] } } });
+    expect(host.querySelector('details p')?.textContent).toBe('separationSectionHint');
+  });
+
+  it('offers only the two original engines without capabilities', async () => {
+    const legacy = { ...settings, engine: 'roformer', stems: ['vocals'] };
+    await showSeparator({ engines: undefined, settings: { engine: legacy.engine, runtime: legacy.runtime } }, legacy);
+    expect(host.querySelector('details p')?.textContent).toBe('separationSectionHint');
+    expect([...host.querySelectorAll('[aria-pressed]')].map(item => item.textContent))
+      .toEqual(['HT-Demucs', 'Mel-Band RoFormer']);
+    expect(choice('Mel-Band RoFormer')?.getAttribute('aria-pressed')).toBe('true');
+    await pick('separationRuntimeGpu');
+    expect(writes('settings')).toEqual([{ ...legacy, runtime: 'cuda' }]);
+    await start();
+    expect(writes('runtime/install')).toEqual([{ asset_id: 'roformer' }]);
+  });
+
+  it.each([false, true])('rechecks a conflicting legacy engine before acting (downloading: %s)', async downloading => {
+    vi.useFakeTimers();
+    const external = { ...settings, engine: 'roformer', stems: ['vocals'] };
+    await showSeparator({
+      engines: undefined, settings: { engine: 'htdemucs', runtime: 'cpu' },
+      active_download: downloading ? { done: false, downloaded_bytes: 1, total_bytes: 10 } : null,
+    }, external);
+    expect(choice('HT-Demucs')?.getAttribute('aria-pressed')).toBe('true');
+    const unavailable = vi.fn(async () => response({ error: 'runtime unavailable' }, 503));
+    readStatus = unavailable;
+    await pick('separationRuntimeGpu');
+    expect(unavailable).toHaveBeenCalled();
+    expect(button('download')).toBeNull();
+    expect(button('remove')).toBeNull();
+    expect(choice('separationRuntimeGpu')).toBeUndefined();
+    if (downloading) expect(button('cancelDownload')?.disabled).toBe(false);
+    await pick('Mel-Band RoFormer');
+    expect(writes('settings')).toEqual([]);
+    expect(writes('remove')).toEqual([]);
+
+    readStatus = undefined;
+    status.settings = { engine: external.engine, runtime: external.runtime };
+    status.active_download = null;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(choice('Mel-Band RoFormer')?.getAttribute('aria-pressed')).toBe('true');
+    expect(writes('settings')).toEqual([]);
+    await act(async () => button('remove')!.click());
+    expect(writes('remove')).toEqual([{ asset_id: 'roformer' }]);
+    await pick('separationRuntimeGpu');
+    expect(writes('settings')).toEqual([{ ...external, runtime: 'cuda' }]);
+    await start();
+    expect(writes('runtime/install')).toEqual([{ asset_id: 'roformer' }]);
+  });
+
+  it('restores M, preserves the stem subset on a device change and resets it for S and SW', async () => {
+    await showSeparator();
+    expect(choice('DeFormer M')?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.querySelector('[role="combobox"]')).toBeNull();
+    await act(async () => button('remove')!.click());
+    expect(writes('remove')).toEqual([{ asset_id: 'deformer_m' }]);
+    await pick('separationRuntimeGpu');
+    const gpu = { ...settings, runtime: 'cuda' };
+    expect(writes('settings')).toEqual([gpu]);
+    status.set = { ready: false, bytes: 100, installed_bytes: 0, files: 1 };
+    await pick('DeFormer S');
+    expect(writes('settings')[1]).toEqual({ ...gpu, engine: 'deformer_s', stems: capabilities.deformer_s.stems });
+    expect(button('remove')).toBeNull();
+    status.active_download = { done: true };
+    await start();
+    expect(writes('runtime/install')).toEqual([{ asset_id: 'deformer_s' }]);
+    status.set = { ready: true, bytes: 300, installed_bytes: 300, files: 1 };
+    await pick('BS-RoFormer-SW');
+    expect(writes('settings')[2]).toEqual({ ...gpu, engine: 'bs_roformer_sw', stems: capabilities.bs_roformer_sw.stems });
+    await act(async () => button('remove')!.click());
+    expect(writes('remove')[1]).toEqual({ asset_id: 'bs_roformer_sw' });
+  });
+
+  it('locks actions through PUT and refresh, ignores an older GET and keeps the confirmed engine on rejection', async () => {
+    await showSeparator();
+    const old = structuredClone(status);
+    const stale = deferred<Response>();
+    readStatus = () => stale.promise;
+    await act(async () => button('remove')!.click());
+    const pending = deferred<Response>();
+    save = () => pending.promise;
+    await pick('DeFormer S');
+    await pick('HT-Demucs');
+    await pick('separationRuntimeGpu');
+    expect(writes('settings')).toHaveLength(1);
+    expect(button('download')!.disabled).toBe(true);
+    expect(button('remove')!.disabled).toBe(true);
+    const fresh = deferred<Response>();
+    readStatus = () => fresh.promise;
+    await act(async () => pending.resolve(response({})));
+    expect(button('download')!.disabled).toBe(true);
+    await act(async () => fresh.resolve(response(structuredClone(status))));
+    await act(async () => stale.resolve(response(old)));
+    expect(button('download')!.disabled).toBe(false);
+    expect(choice('DeFormer S')?.getAttribute('aria-pressed')).toBe('true');
+    save = async () => response({ error: 'separator refused' }, 409);
+    await pick('BS-RoFormer-SW');
+    await openDetails(host);
+    expect(host.textContent).toContain('separator refused');
+    expect(choice('DeFormer S')?.getAttribute('aria-pressed')).toBe('true');
+    await start();
+    expect(writes('runtime/install')).toEqual([{ asset_id: 'deformer_s' }]);
+  });
+
+  it.each([true, false])('retries a failed confirmation before allowing another PUT (downloading: %s)', async downloading => {
+    vi.useFakeTimers();
+    await showSeparator({ active_download: downloading ? { done: false, downloaded_bytes: 1, total_bytes: 10 } : null });
+    readStatus = async () => response({ error: 'refresh failed' }, 503);
+    await pick('DeFormer S');
+    expect(choice('separationRuntimeGpu')).toBeUndefined();
+    expect(button('download')).toBeNull();
+    expect(button('remove')).toBeNull();
+    await pick('HT-Demucs');
+    expect(writes('settings')).toHaveLength(1);
+    readStatus = undefined;
+    status.active_download = null;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(choice('DeFormer S')?.getAttribute('aria-pressed')).toBe('true');
+    expect(choice('separationRuntimeGpu')).toBeDefined();
+    expect(button('download')!.disabled).toBe(false);
+    expect(writes('settings')).toHaveLength(1);
+    await act(async () => button('remove')!.click());
+    expect(writes('remove')).toEqual([{ asset_id: 'deformer_s' }]);
+  });
+
+  it('adopts an external engine and device change from a fresh download poll', async () => {
+    vi.useFakeTimers();
+    await showSeparator({ active_download: { done: false, downloaded_bytes: 1, total_bytes: 10 } });
+    status.settings = { ...settings, engine: 'bs_roformer_sw', runtime: 'cuda', stems: ['guitar'] };
+    status.active_download = null;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(choice('BS-RoFormer-SW')?.getAttribute('aria-pressed')).toBe('true');
+    expect(choice('DeFormer M')?.getAttribute('aria-pressed')).toBe('false');
+    expect(choice('separationRuntimeGpu')?.className).toContain('border-pink-400');
+    expect(button('download')!.disabled).toBe(false);
+    await act(async () => button('remove')!.click());
+    expect(writes('remove')).toEqual([{ asset_id: 'bs_roformer_sw' }]);
+    await pick('separationRuntimeCpu');
+    expect(writes('settings')).toEqual([{ ...settings, engine: 'bs_roformer_sw', stems: ['guitar'] }]);
+  });
+
+  it.each(['future_engine', 'deformer_m'])('requires explicit selection for unavailable %s but allows cancellation', async engine => {
+    await showSeparator({
+      engines: { deformer_s: capabilities.deformer_s }, settings: { ...settings, engine },
+      active_download: { done: false, downloaded_bytes: 1, total_bytes: 10 },
+    });
+    expect(choice('DeFormer M')).toBeUndefined();
+    status.active_download = null;
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="cancelDownload"]')!.click());
+    expect(calls.some(call => call.url === '/v1/separation/runtime/cancel')).toBe(true);
+    expect(host.querySelector('[aria-pressed="true"]')).toBeNull();
+    expect(button('download')).toBeNull();
+    expect(button('remove')).toBeNull();
+    expect(choice('separationRuntimeGpu')).toBeUndefined();
+    expect(writes('settings')).toEqual([]);
+    await pick('DeFormer S');
+    await start();
+    expect(writes('runtime/install')).toEqual([{ asset_id: 'deformer_s' }]);
+  });
 });
 
 it('leaves connection notes to the settings window and reloads the setup catalogue once on reconnect', async () => {
@@ -473,6 +696,7 @@ describe('saving a model set from Settings', () => {
     selections = [localCover] as { capability: string; mode: string; local_engine: string | null; cloud_model: string | null }[],
     readCloudCatalog = async () => response(emptyCloudCatalog),
     karaoke = { provider: 'parakeet', openrouter_model: null as string | null },
+    karaokeStatus = undefined as ((init?: RequestInit) => Response) | undefined,
     assistant = { provider: 'none', openrouter_model: null as string | null },
   } = {}) {
     const close = vi.fn();
@@ -511,6 +735,7 @@ describe('saving a model set from Settings', () => {
         engines: [{ id: 'cover-engine', display_name: 'Test cover engine', capabilities: ['cover_art'], execution_mode: 'local', installed: true }],
       });
       if (url === '/v1/configuration') return response({ selections });
+      if (url === '/v1/karaoke/status' && karaokeStatus) return karaokeStatus(init);
       if (url === '/v1/karaoke/status' || url === '/v1/assistant/status' || url === '/v1/assistant/runtime') {
         const status = url === '/v1/karaoke/status' ? karaoke : assistant;
         return response({
@@ -585,10 +810,107 @@ describe('saving a model set from Settings', () => {
       .find(option => option.textContent?.startsWith('Q6_K'))!.click());
   }
 
+  it('keeps the last settings section in a keyboard-focusable scroll area below the sidebar title', async () => {
+    await mountSettings({ initialTarget: 'account' });
+    const nav = host.querySelector('nav')!;
+    const list = nav.querySelector<HTMLElement>('[role="group"]')!;
+    expect(list.classList.contains('min-h-0')).toBe(true);
+    expect(list.classList.contains('overflow-y-auto')).toBe(true);
+    expect(list.previousElementSibling?.textContent).toBe('settings');
+    expect(list.tabIndex).toBe(0);
+    list.focus();
+    expect(document.activeElement).toBe(list);
+
+    const last = list.querySelector<HTMLButtonElement>('button:last-child')!;
+    expect(last.textContent).toContain('aboutSectionHint');
+    last.focus();
+    expect(document.activeElement).toBe(last);
+    await act(async () => last.click());
+    expect(host.querySelector('#settings-page-title')?.textContent).toBe('about');
+  });
+
   it.each([['none', 'CrisperWhisper 2.0 Turbo'], ['parakeet', 'Parakeet']])('selects the karaoke engine for %s without replacing a saved choice', async (provider, label) => {
     await mountSettings({ initialTarget: 'models:karaoke', karaoke: { provider, openrouter_model: null } });
     const active = [...host.querySelectorAll('button[aria-pressed="true"]')];
     expect(active.some(button => button.textContent?.includes(label))).toBe(true);
+  });
+
+  const crisper = { kind: 'model', id: 'crisperwhisper-turbo', label: 'CrisperWhisper', bytes: 1024, installed: false };
+  const asr = { kind: 'model', id: 'qwen3-asr-06b-q8', label: 'ASR', bytes: 2048, variant_bytes: 4096, installed: true };
+  const aligner = { kind: 'model', id: 'qwen3-align-06b-q8', label: 'Aligner', bytes: 2048, installed: true };
+  const whisperPicker = () => host.querySelector<HTMLInputElement>('input[role="combobox"][aria-label*="CrisperWhisper"]');
+  async function whisperOptions() {
+    await act(async () => whisperPicker()!.click());
+    return [...document.querySelectorAll<HTMLElement>('[role="listbox"][aria-label*="CrisperWhisper"] [role="option"]')];
+  }
+
+  it.each([
+    { assets: [crisper] },
+    { assets: [asr, crisper] },
+    { assets: [{ ...asr, variant_bytes: undefined }, aligner, crisper] },
+    { assets: [{ ...asr, variant_bytes: 0 }, aligner, crisper] },
+  ])('keeps the original Whisper control without advertised pair support ($#)', async ({ assets }) => {
+    await mountSettings({ initialTarget: 'models:karaoke', karaokeStatus: () => response({ provider: 'whisper', assets }) });
+    expect([...host.querySelectorAll('button[aria-pressed="true"]')].some(button => button.textContent === 'CrisperWhisper 2.0 Turbo')).toBe(true);
+    expect(whisperPicker()).toBeNull();
+    expect(host.textContent).not.toContain('Qwen3-ASR');
+  });
+
+  it('defaults to Crisper, saves either model and manages the Qwen pair under the ASR id', async () => {
+    let saved: string | null = null;
+    const writes: unknown[] = [];
+    await mountSettings({ initialTarget: 'models:karaoke', karaokeStatus: init => {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        saved = body.whisper_model === crisper.id ? null : body.whisper_model;
+      }
+      return response({ provider: 'whisper', whisper_model: saved, assets: [asr, aligner, crisper],
+        set: { ready: saved === asr.id, with_model: true, bytes: 4096, installed_bytes: 4096 } });
+    } });
+    expect(whisperPicker()!.value).toContain('CrisperWhisper');
+    expect(whisperPicker()!.getAttribute('aria-label')).toContain('Qwen3-ASR');
+    const options = await whisperOptions();
+    expect(options).toHaveLength(2);
+    expect(options[1].textContent).toContain('Qwen3-ASR + ForcedAligner ✓ · 4 kB');
+    await act(async () => options[1].click());
+    expect(whisperPicker()!.value).toContain('Qwen3-ASR');
+    for (const action of ['remove', 'download']) {
+      const button = whisperPicker()!.closest('.scroll-mt-4')!.querySelector<HTMLButtonElement>(`button[title="${action}"]`)!;
+      await act(async () => button.click());
+      const url = action === 'remove' ? '/v1/karaoke/remove' : '/v1/karaoke/install';
+      expect(JSON.parse(String(calls.find(call => call.url === url)?.init?.body))).toEqual({ asset_id: 'whisper', model_id: asr.id });
+    }
+    const [first] = await whisperOptions();
+    await act(async () => first.click());
+    expect(writes).toEqual([{ whisper_model: asr.id }, { whisper_model: crisper.id }]);
+    expect(whisperPicker()!.value).toContain('CrisperWhisper');
+  });
+
+  it.each([
+    { provider: 'whisper', saved: null, expected: 'CrisperWhisper' },
+    { provider: 'parakeet', saved: null, expected: 'CrisperWhisper' },
+    { provider: 'parakeet', saved: undefined, expected: 'CrisperWhisper' },
+    { provider: 'whisper', saved: asr.id, expected: 'Qwen3-ASR + ForcedAligner' },
+  ])('restores incomplete Qwen and follows $provider / $saved after a refused change', async ({ provider, saved, expected }) => {
+    const writes: unknown[] = [];
+    await mountSettings({ initialTarget: 'models:karaoke', karaokeStatus: init => {
+      if (init?.method === 'PUT') {
+        writes.push(JSON.parse(String(init.body)));
+        return response({ error: 'Rejected' }, 409);
+      }
+      return response({
+        provider: writes.length ? provider : 'whisper',
+        whisper_model: writes.length ? saved : asr.id,
+        assets: [asr, { ...aligner, installed: false }, crisper],
+      });
+    } });
+    expect(whisperPicker()!.value).toContain('Qwen3-ASR + ForcedAligner');
+    expect(whisperPicker()!.value).not.toContain('✓');
+    const [first] = await whisperOptions();
+    await act(async () => first.click());
+    expect(writes).toEqual([{ whisper_model: crisper.id }]);
+    expect(whisperPicker()!.value).toContain(expected);
   });
 
   it('opens the karaoke group of Models and scrolls to it for the models:karaoke target', async () => {
@@ -1299,11 +1621,125 @@ describe('optional capability reads', () => {
 });
 
 describe('where each part runs', () => {
+  it('keeps column headers and labels all three paths in one row per model', async () => {
+    host = document.createElement('div');
+    root = createRoot(host);
+    await act(async () => root.render(<WhereItRuns trainingVram={null} />));
+    await act(async () => host.querySelector('summary')!.click());
+
+    const labels = ['hubColNvidia', 'hubColOther', 'hubColNone'];
+    const values = { cuda: 'CUDA', vulkan: 'Vulkan', cpu: 'hubOnCpu', none: 'hubNotHere' };
+    expect(host.querySelectorAll('table')).toHaveLength(1);
+    expect([...host.querySelectorAll('thead th[scope="col"]')].map(header => header.textContent))
+      .toEqual(['hubColPart', ...labels]);
+    const rows = host.querySelectorAll('tbody tr');
+    expect(rows).toHaveLength(WHERE_IT_RUNS.length);
+    WHERE_IT_RUNS.forEach(({ part, name, nvidia, other, none }, index) => {
+      expect(host.textContent!.split(name)).toHaveLength(2);
+      expect(rows[index].querySelector('th[scope="row"]')?.textContent).toBe(`${part} · ${name}`);
+      const cells = [...rows[index].querySelectorAll('td')];
+      expect(cells.map(cell => cell.querySelector('[aria-hidden="true"]')?.textContent)).toEqual(labels);
+      expect(cells.map(cell => cell.lastElementChild?.textContent)).toEqual([values[nvidia], values[other], values[none]]);
+    });
+  });
+
   it('says HT-Demucs and Mel-Band RoFormer compute on AMD and Intel cards through Vulkan', () => {
     const row = (name: string) => WHERE_IT_RUNS.find(entry => entry.name === name);
     expect(row('HT-Demucs')?.other).toBe('vulkan');
     expect(row('Mel-Band RoFormer')?.other).toBe('vulkan');
   });
+
+  it('lists exactly the five separation engines', () => {
+    const names = WHERE_IT_RUNS.filter(row => row.part === 'hubPartStems').map(row => row.name);
+    expect(names.sort()).toEqual(['BS-RoFormer-SW', 'DeFormer M', 'DeFormer S', 'HT-Demucs', 'Mel-Band RoFormer']);
+  });
+
+  it.each(['DeFormer S', 'DeFormer M', 'BS-RoFormer-SW'])('shows the hardware paths for %s', name => {
+    expect(WHERE_IT_RUNS.find(row => row.name === name)).toMatchObject({
+      nvidia: 'cuda', other: 'vulkan', none: 'cpu',
+    });
+  });
+
+  it('uses unique engine names as row keys', () => {
+    expect(new Set(WHERE_IT_RUNS.map(row => row.name)).size).toBe(WHERE_IT_RUNS.length);
+  });
+});
+
+it.each([0.9, 1, 1.2])('reveals only the clipped part of the current settings button across layout changes and reopening at zoom %s', async zoom => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const render = (isOpen: boolean, target = 'about') => act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <SettingsModal isOpen={isOpen} target={target} onNavigate={vi.fn()} onClose={vi.fn()} theme="light" onToggleTheme={vi.fn()} />
+    </QueryClientProvider>
+  ));
+  let height = 300;
+  let width = 0;
+  const sidebar = 'nav [role="group"]';
+  const chips = '.overflow-x-auto';
+  const pageScroll = vi.spyOn(window, 'scrollTo');
+  const scrollIntoView = vi.fn();
+  const originalScroll = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = scrollIntoView;
+  const originalZoom = document.documentElement.style.zoom;
+  const screenRect = (x: number, y: number, w: number, h: number) =>
+    new DOMRect(x * zoom, y * zoom, w * zoom, h * zoom);
+  const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.matches(sidebar)) return screenRect(20, 80, height ? 200 : 0, height);
+    if (this.matches(chips)) return screenRect(20, 80, width, width ? 30 : 0);
+    const parent = this.parentElement;
+    const last = this.matches(':last-child');
+    if (parent?.matches(sidebar)) return screenRect(20, 80 + (last ? 500 : 0) - parent.scrollTop, 200, 50);
+    if (parent?.matches(chips)) return screenRect(20 + (last ? 800 : 0) - parent.scrollLeft, 80, 100, 30);
+    return new DOMRect();
+  });
+  try {
+    document.documentElement.style.zoom = String(zoom);
+    await render(true);
+    const list = host.querySelector<HTMLElement>(sidebar)!;
+    const row = host.querySelector<HTMLElement>(chips)!;
+    const close = host.querySelector<HTMLButtonElement>('button[aria-label="close"]')!;
+    close.focus();
+    expect(list.scrollTop).toBe(250);
+    expect(row.scrollLeft).toBe(0);
+    expect(row.querySelector('[aria-current="page"]')?.textContent).toBe('about');
+
+    height = 0;
+    width = 350;
+    window.dispatchEvent(new Event('resize'));
+    expect(row.scrollLeft).toBe(550);
+    expect(list.scrollTop).toBe(250);
+    row.scrollLeft = 580;
+    window.dispatchEvent(new Event('resize'));
+    expect(row.scrollLeft).toBe(580);
+    row.scrollLeft = 100;
+    await render(true);
+    expect(row.scrollLeft).toBe(100);
+    await render(true, 'account');
+    expect(row.scrollLeft).toBe(0);
+    expect(list.scrollTop).toBe(250);
+
+    width = 0;
+    height = 220;
+    window.dispatchEvent(new Event('resize'));
+    expect(list.scrollTop).toBe(0);
+    expect(document.activeElement).toBe(close);
+    await render(false);
+    await render(true);
+    expect(host.querySelector<HTMLElement>(sidebar)!.scrollTop).toBe(330);
+    expect(pageScroll).not.toHaveBeenCalled();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  } finally {
+    document.documentElement.style.zoom = originalZoom;
+    bounds.mockRestore();
+    pageScroll.mockRestore();
+    if (originalScroll) Element.prototype.scrollIntoView = originalScroll;
+    else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    client.clear();
+  }
 });
 
 it('opens the settings after they were closed and closes them on Escape', async () => {

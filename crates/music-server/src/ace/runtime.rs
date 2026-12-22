@@ -1,8 +1,9 @@
 use super::AceClient;
 use anyhow::{bail, Context, Result};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -31,6 +32,162 @@ struct Running {
     client: AceClient,
     lease: Weak<()>,
     reached_ready: bool,
+    startup_log: Option<StartupLog>,
+}
+
+struct StartupLog {
+    writers: LogWriters,
+    output: Option<StartupOutput>,
+}
+
+// Each writer appends one byte on entry and one on exit. Separate counters
+// let us detect both earlier and later writers without locking the log.
+struct LogWriters {
+    starts: File,
+    finishes: File,
+    generation: u64,
+}
+
+impl LogWriters {
+    fn enter(path: &Path) -> Option<Self> {
+        let counter = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(name)
+                .ok()?;
+            file.metadata().ok()?.is_file().then_some(file)
+        };
+        let mut starts = counter(".starts")?;
+        let finishes = counter(".finishes");
+        // Sample completed writers before registering. Simultaneous entrants
+        // cannot both be alone, even if one exits before the other reads.
+        let completed = finishes.as_ref().and_then(|file| file.metadata().ok());
+        starts.write_all(b"+").ok()?;
+        let generation = completed?.len().checked_add(1)?;
+        Some(Self { starts, finishes: finishes?, generation })
+    }
+}
+
+impl Drop for LogWriters {
+    fn drop(&mut self) {
+        // An unmatched start disables attribution rather than risking a false cause.
+        let _ = self.finishes.write_all(b"-");
+    }
+}
+
+impl StartupLog {
+    fn begin(path: &Path, reader: Option<File>) -> Option<Self> {
+        let writers = LogWriters::enter(path);
+        let output = reader.and_then(StartupOutput::begin);
+        Some(Self { writers: writers?, output })
+    }
+
+    fn cause(&mut self) -> Option<&'static str> {
+        let cause = self.output.as_mut()?.cause()?;
+        // Check after reading: another writer may have started during the read.
+        (self.writers.starts.metadata().ok()?.len() == self.writers.generation).then_some(cause)
+    }
+}
+
+struct StartupOutput {
+    file: File,
+    start: u64,
+    boundary: String,
+}
+
+impl StartupOutput {
+    const SEPARATOR: &'static str = "[ACE-Step] Server startup (unix_ns=";
+
+    fn begin(mut file: File) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        // A launch separator lets us detect truncate-and-regrow without reading prior runs.
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let boundary = format!("\n{}{timestamp})\n", Self::SEPARATOR);
+        let start = metadata.len();
+        file.write_all(boundary.as_bytes()).ok()?;
+        Some(Self { file, start, boundary })
+    }
+
+    fn cause(&mut self) -> Option<&'static str> {
+        const LIMIT: u64 = 64 * 1024;
+        let boundary_len = self.boundary.len() as u64;
+        let output_start = self.start.checked_add(boundary_len)?;
+        let end = self.file.metadata().ok()?.len();
+        let size = end.checked_sub(output_start)?.min(LIMIT - boundary_len);
+        let offset = end - size;
+        self.file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = vec![0; size as usize];
+        self.file.read_exact(&mut bytes).ok()?;
+        self.file.seek(SeekFrom::Start(self.start)).ok()?;
+        let mut boundary = vec![0; self.boundary.len()];
+        self.file.read_exact(&mut boundary).ok()?;
+        if boundary != self.boundary.as_bytes() {
+            return None;
+        }
+        let mut lines = bytes.split(|&byte| byte == b'\n');
+        // Check the entire tail before attributing any interleaved diagnostics.
+        if lines.clone().any(|line| line.starts_with(Self::SEPARATOR.as_bytes())) {
+            return None;
+        }
+        if offset > output_start {
+            lines.next();
+        }
+        lines.rev().find_map(|line| {
+            let line = String::from_utf8_lossy(line);
+            startup_marker(line.trim_end_matches('\r'))
+        })
+    }
+}
+
+fn startup_marker(line: &str) -> Option<&'static str> {
+    if line.starts_with("[Server] ERROR: no GGUF models found in ") {
+        return Some("No GGUF models found");
+    }
+    if line.starts_with("[Server] ERROR: no usable pipeline, synth missing:") {
+        return Some("Missing synthesis components for the pipeline");
+    }
+    if line.starts_with("[Server] FATAL: cannot bind ") {
+        return Some("Server could not bind its listening socket");
+    }
+    if line == "[Load] FATAL: no backend available" {
+        return Some("No compute backend available");
+    }
+    if let Some(path) = line.strip_prefix("[Load] FATAL: STUDIO_CUDA_BACKEND=") {
+        return path.strip_suffix(" did not load")
+            .filter(|path| !path.is_empty())
+            .map(|_| "CUDA backend library failed to load");
+    }
+    if let Some(test) = line.strip_prefix("[Load] FATAL: self-test on ") {
+        let (device, failure) = test.split_once(' ')?;
+        if device.is_empty() {
+            return None;
+        }
+        if failure == "could not allocate" || failure.starts_with("could not allocate ") {
+            return Some("Backend self-test allocation failed");
+        }
+        if failure.starts_with("failed (status ") {
+            return Some("Backend self-test failed");
+        }
+    }
+    if let Some(request) = line.strip_prefix("[Load] FATAL: --device ")
+        .or_else(|| line.strip_prefix("--device "))
+    {
+        let (device, rest) = request.split_once(' ')?;
+        if !device.is_empty() && rest.starts_with("not found. Available:") {
+            return Some("Requested device not found");
+        }
+    }
+    None
 }
 
 impl Running {
@@ -41,6 +198,10 @@ impl Running {
             let healthy = self.client.health().await;
             self.check_startup_child()?;
             if healthy {
+                // A ready child can still write into another launch's startup tail.
+                if let Some(log) = &mut self.startup_log {
+                    log.output = None;
+                }
                 self.reached_ready = true;
                 return Ok(self);
             }
@@ -62,7 +223,13 @@ impl Running {
                 }
                 Device::Default => String::new(),
             };
-            bail!("ACE-Step exited {stage}{backend} with {status}. See {}", self.launch.log_path.display());
+            let mut message = format!("ACE-Step exited {stage}{backend} with {status}.");
+            if !self.reached_ready {
+                if let Some(cause) = self.startup_log.as_mut().and_then(StartupLog::cause) {
+                    message.push_str(&format!(" {cause}."));
+                }
+            }
+            bail!("{message} See {}", self.launch.log_path.display());
         }
         Ok(())
     }
@@ -317,25 +484,37 @@ impl Launch {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .with_context(|| format!("open the ACE-Step log {}", self.log_path.display()))?;
-        command
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log));
+        let startup_log = self.redirect_log(&mut command)?;
         let child = music_core::process::spawn_dying_with_parent(command)
             .with_context(|| format!("start ACE-Step at {}", executable.display()))?;
         music_core::process::adopt(&child);
         Ok(Running {
             launch: self,
+            startup_log,
             device,
             child,
             client: AceClient::new(&format!("http://127.0.0.1:{port}")),
             lease: Weak::new(),
             reached_ready: false,
         })
+    }
+
+    fn redirect_log(&self, command: &mut Command) -> Result<Option<StartupLog>> {
+        // Clone the writer rather than reopening a path that may have rotated.
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        let (log, readable) = match options.read(true).open(&self.log_path) {
+            Ok(log) => (log, true),
+            Err(_) => {
+                let log = options.read(false).open(&self.log_path)
+                    .with_context(|| format!("open the ACE-Step log {}", self.log_path.display()))?;
+                (log, false)
+            }
+        };
+        command.stdout(Stdio::from(log.try_clone()?));
+        let reader = if readable { log.try_clone().ok() } else { None };
+        command.stderr(Stdio::from(log));
+        Ok(StartupLog::begin(&self.log_path, reader))
     }
 }
 
@@ -348,7 +527,141 @@ mod tests {
     #[ignore = "subprocess fixture for ACE-Step startup diagnostics"]
     fn ace_early_exit_fixture() {
         assert!(std::env::var_os("YUE_TEST_ACE_EARLY_EXIT").is_some());
+        if let Ok(diagnostic) = std::env::var("YUE_TEST_ACE_DIAGNOSTIC") {
+            eprintln!("\n{diagnostic}");
+        }
         std::process::exit(23);
+    }
+
+    #[test]
+    fn only_current_pre_ready_child_diagnostics_supply_a_fixed_cause() {
+        let folder = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            executable: std::env::current_exe().unwrap(),
+            models_root: folder.path().to_owned(),
+            adapters_root: None,
+            device: None,
+            cuda_backend: None,
+            managed_data_root: None,
+            log_path: folder.path().join("ace.log"),
+        };
+        let old = b"[Server] ERROR: no GGUF models found in private-models\n";
+        std::fs::write(&launch.log_path, old).unwrap();
+        let fatal = "[Server] FATAL: cannot bind 127.0.0.1:1234\n\
+                     [Load] FATAL: STUDIO_CUDA_BACKEND=C:/private dir/key.dll did not load\n\
+                     private-user-text";
+        for (diagnostic, reached_ready, expected) in [
+            ("unknown private failure", false, ""),
+            ("prompt: [Load] FATAL: no backend available\n[Load] FATAL: self-test on GPU", false, ""),
+            (fatal, false, " CUDA backend library failed to load."),
+            (fatal, true, ""),
+        ] {
+            let mut command = Command::new(&launch.executable);
+            command
+                .args(["--ignored", "--exact", "ace::runtime::tests::ace_early_exit_fixture", "--nocapture"])
+                .env("YUE_TEST_ACE_EARLY_EXIT", "1")
+                .env("YUE_TEST_ACE_DIAGNOSTIC", diagnostic)
+                .stdin(Stdio::null());
+            let startup_log = launch.redirect_log(&mut command).unwrap();
+            let mut child = command.spawn().unwrap();
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(23));
+            let mut process = Running {
+                launch: launch.clone(),
+                device: Device::Cuda("private-id".into()),
+                child,
+                client: AceClient::new("http://127.0.0.1:1"),
+                lease: Weak::new(),
+                reached_ready,
+                startup_log,
+            };
+            let stage = if reached_ready { "after readiness" } else { "while waiting for readiness" };
+            assert_eq!(
+                process.check_startup_child().unwrap_err().to_string(),
+                format!("ACE-Step exited {stage} (requested backend: CUDA0) with {status}.{expected} See {}",
+                    launch.log_path.display())
+            );
+        }
+        assert!(std::fs::read(&launch.log_path).unwrap().starts_with(old));
+    }
+
+    #[test]
+    fn startup_markers_distinguish_device_pipeline_and_self_test_errors() {
+        for (line, cause) in [
+            ("[Server] ERROR: no usable pipeline, synth missing: model", "Missing synthesis components for the pipeline"),
+            ("[Server] FATAL: cannot bind localhost", "Server could not bind its listening socket"),
+            ("[Load] FATAL: no backend available", "No compute backend available"),
+            ("[Load] FATAL: self-test on CUDA0 could not allocate buffer", "Backend self-test allocation failed"),
+            ("[Load] FATAL: self-test on Vulkan1 failed (status 1)", "Backend self-test failed"),
+            ("--device CUDA0 not found. Available: CPU", "Requested device not found"),
+        ] {
+            assert_eq!(startup_marker(line), Some(cause));
+        }
+    }
+
+    #[test]
+    fn overlapping_launches_suppress_even_the_last_recognized_cause() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ace.log");
+        let open = || OpenOptions::new().create(true).append(true).read(true).open(&path).unwrap();
+        let mut first = StartupLog::begin(&path, Some(open())).unwrap();
+        open().write_all(b"[Load] FATAL: no backend available\n").unwrap();
+        assert_eq!(first.cause(), Some("No compute backend available"));
+        let mut second = StartupLog::begin(&path, Some(open())).unwrap();
+        assert_eq!(first.cause(), None);
+        open().write_all(b"[Server] FATAL: cannot bind localhost\n").unwrap();
+        assert_eq!(first.cause(), None);
+        assert_eq!(second.cause(), None);
+        open().write_all(&[b'x'; 70 * 1024]).unwrap();
+        open().write_all(b"\n[Server] FATAL: cannot bind localhost\n").unwrap();
+        drop(second);
+        assert_eq!(first.cause(), None);
+        drop(first);
+
+        let first = StartupLog::begin(&path, Some(open())).unwrap();
+        let mut second = StartupLog::begin(&path, Some(open())).unwrap();
+        open().write_all(&[b'x'; 70 * 1024]).unwrap();
+        open().write_all(b"\n[Load] FATAL: no backend available\n").unwrap();
+        drop(first);
+        assert_eq!(second.cause(), None);
+        drop(second);
+
+        let mut independent = StartupLog::begin(&path, Some(open())).unwrap();
+        open().write_all(b"[Load] FATAL: no backend available\n").unwrap();
+        assert_eq!(independent.cause(), Some("No compute backend available"));
+    }
+
+    #[test]
+    fn writer_without_a_reader_still_invalidates_overlapping_diagnostics() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ace.log");
+        let mut file = OpenOptions::new().create(true).append(true).read(true).open(&path).unwrap();
+        let mut first = StartupLog::begin(&path, Some(file.try_clone().unwrap())).unwrap();
+        let second = StartupLog::begin(&path, None).unwrap();
+        file.write_all(b"[Load] FATAL: no backend available\n").unwrap();
+        drop(second);
+        assert_eq!(first.cause(), None);
+    }
+
+    #[test]
+    fn startup_tail_ignores_cut_lines_and_handles_non_utf8_and_truncation() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"old log\n").unwrap();
+        let mut log = StartupOutput::begin(file).unwrap();
+        let mut tail = b"[Load] FATAL: no backend available\n".to_vec();
+        tail.resize(64 * 1024 - log.boundary.len(), b'x');
+        log.file.write_all(b"prompt: ").unwrap();
+        log.file.write_all(&tail).unwrap();
+        assert_eq!(log.cause(), None);
+        log.file.seek(SeekFrom::End(0)).unwrap();
+        log.file.write_all(b"\n[Server] ERROR: no GGUF models found in \xff\r\n").unwrap();
+        assert_eq!(log.cause(), Some("No GGUF models found"));
+        log.file.set_len(0).unwrap();
+        assert_eq!(log.cause(), None);
+        log.file.rewind().unwrap();
+        log.file.write_all(&[b'x'; 256]).unwrap();
+        log.file.write_all(b"\n[Load] FATAL: no backend available\n").unwrap();
+        assert_eq!(log.cause(), None);
     }
 
     #[tokio::test]
@@ -378,6 +691,7 @@ mod tests {
                     log_path: PathBuf::from("ace-server.log"),
                 },
                 device,
+                startup_log: None,
                 child,
                 client: AceClient::new("http://127.0.0.1:1"),
                 lease: Weak::new(),
@@ -509,6 +823,7 @@ mod tests {
                 client: AceClient::new(&format!("http://{address}")),
                 lease: Weak::new(),
                 reached_ready: true,
+                startup_log: None,
             })),
         };
         let first = runtime.start_with_device(launch.clone(), selected).await.unwrap();
@@ -559,6 +874,7 @@ mod tests {
             client: AceClient::new(&format!("http://{address}")),
             lease: Weak::new(),
             reached_ready: true,
+            startup_log: None,
         });
         let (reuse, ()) = tokio::join!(runtime.start_with_device(launch.clone(), selected), async {
             tokio::time::timeout(Duration::from_secs(1), entered.notified()).await.unwrap();
@@ -604,6 +920,7 @@ mod tests {
             client: AceClient::new(&format!("http://{address}")),
             lease: Weak::new(),
             reached_ready: false,
+            startup_log: None,
         }.wait_until_ready());
         tokio::time::timeout(Duration::from_secs(1), entered.notified()).await.unwrap();
         assert!(!pending_cpu.is_finished(), "a slow probe must leave the CPU child pending");

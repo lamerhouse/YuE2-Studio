@@ -4,9 +4,9 @@
 
 *All models. All engines. One studio.* · **ex YuE2 Studio**
 
-[English](README.md) · [Русский](https://timoncool.github.io/YuE2-Studio/ru.html) · [中文](https://timoncool.github.io/YuE2-Studio/zh.html) · [日本語](https://timoncool.github.io/YuE2-Studio/ja.html) · [한국어](https://timoncool.github.io/YuE2-Studio/ko.html) · [Português](https://timoncool.github.io/YuE2-Studio/pt.html) · **Magyar**
+[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Português](README.pt.md) · **Magyar**
 
-YuE2, ACE-Step és MiniMax egyetlen zenei stúdióban. Importálj dalokat és lejátszási listákat, hasonlítsd össze a felvételeket, és próbálj ki más énekhangokat az RVC segítségével.
+YuE2, ACE Music V1 Flash, ACE-Step és MiniMax egyetlen zenei stúdióban. Importálj dalokat és lejátszási listákat, hasonlítsd össze a felvételeket, és próbálj ki más énekhangokat az RVC segítségével.
 
 [Ultimate Music Studio letöltése](https://github.com/timoncool/YuE2-Studio/releases/latest) · [Projekt weboldala](https://timoncool.github.io/YuE2-Studio/hu.html) · [A projekt támogatása](DONATE.md)
 
@@ -14,19 +14,25 @@ A **Létrehozás** lapon választhatsz modellt és motort. A **YuE2** stílusbó
 
 ## Az első dal elkészítése
 
-### 6.0 · ACE Music V1 Flash
+Windows x64-re telepítő és hordozható ZIP, Linux x86-64-re kísérleti DEB és AppImage, Apple silicon rendszerű Macre pedig kísérleti DMG csomag érhető el. Az első indításkor a stúdió előre kiválaszt egy, a videokártyádon futtatható modellcsomagot. A letöltés csak a hiányzó fájlokat tölti le, és megszakítás után folytatható.
 
-A létrehozásnál válaszd az ACE Music V1 Flash modellt. Kezdd a Serveurperso motorral, a Low VRAM maradjon automatikus. A tíz profilból elég egyet telepíteni. A HOT-Step és az audio.cpp is választható.
+### ACE Music V1 Flash
+
+A létrehozásnál válaszd az ACE Music V1 Flash modellt. Kezdd a acemusic.cpp motorral, a Low VRAM maradjon automatikus. A tíz profilból elég egyet telepíteni. A HOT-Step-CPP és az audio.cpp is választható.
+
+Az időtartam alapértelmezésben automatikus. Megadhatsz hozzávetőleges hosszt vagy szigorú felső határt is.
+
+A HOT-Step-CPP és egy kompatibilis NVIDIA CUDA kártya segítségével saját felvételeiden is [taníthatsz Flash LoRA-t](guides/en/creating-music.md#hot-step-flash-lora).
 
 Először próbálj ki 30 másodpercet. A stílushoz írd be: „szintipop, 108 BPM, meleg basszus, csilingelő billentyűk”. A dalszöveg a [Verse] és a [Chorus] alá kerül. Hangszeres zenéhez hagyd üresen.
 
-Az ABC bekapcsolásával először kotta készül, nélküle rögtön a zene. Saját ABC-hez a Serveurperso motort válaszd. Régi dalhoz használd fel újra a promptot, válts Flashre, majd készíts új változatot. Az újrarenderelés az eredeti motort használja.
+Az ABC bekapcsolásával először kotta készül, nélküle rögtön a zene. Ha a profil fogad ABC-kottát, illeszd be a kotta mezőjébe. Régi dalhoz használd fel újra a promptot, válts Flashre, majd készíts új változatot. Az újrarenderelés az eredeti motort használja.
+
+A HOT-Step-CPP-ben válaszd a **King Balance** modellt, ha az ének és a hangszerek részletei fontosak, vagy a **King Diverse** modellt, ha változatosabb hangszerelést szeretnél. A Flash nyelvi modell mindkét változata elérhető Q4_K_M, Q8_0 és BF16 formátumban. Mindkettő támogatja a LoRA-t. Az ABC-kotta generálása alapból ki van kapcsolva. Bekapcsolhatod, vagy megadhatod a saját kottádat.
 
 A 6.0 újdonsága még a YuE2-höz készült Ruach FTW 4.6B v1 és v2, a teljes képernyős szövegszerkesztő, valamint a dinamika, a frekvenciaegyensúly és a sztereó szélesség helyi elemzése. [Flash útmutató (angol)](guides/en/creating-music.md#ace-music-v1-flash)
 
-Windows x64-re telepítő és hordozható ZIP, Linux x86-64-re kísérleti DEB és AppImage, Apple silicon rendszerű Macre pedig kísérleti DMG csomag érhető el. Az első indításkor a stúdió előre kiválaszt egy, a videokártyádon futtatható modellcsomagot. A letöltés csak a hiányzó fájlokat tölti le, és megszakítás után folytatható.
-
-Nyisd meg a **Létrehozás** fület, és válaszd ki a YuE2 motort, valamint egy telepített profilt. Add meg a stílust és a dalszöveget, vagy tölts be egy példát. Nyomd meg a **Létrehozás** gombot, és az elkészült dalt meghallgathatod a **Könyvtárban**.
+Nyisd meg a **Létrehozás** fület, és válaszd ki a ACE Music V1 Flash motort, valamint egy telepített profilt. Add meg a stílust és a dalszöveget, vagy tölts be egy példát. Nyomd meg a **Létrehozás** gombot, és az elkészült dalt meghallgathatod a **Könyvtárban**.
 
 ## Könyvtár migrálása
 
@@ -73,7 +79,7 @@ A részletes leírás a [Zenekészítés és -szerkesztés](guides/en/creating-m
 
 ## Vezérlés ügynökkel (MCP)
 
-Az MCP 162 eszközt kínál. Egy ügynök (például a Claude Code) látja és kezelheti az ablakot, illetve ablak nélkül is tudja futtatni a stúdiót.
+Az MCP-n keresztül egy ügynök (például a Claude Code) látja és kezelheti az ablakot, illetve ablak nélkül is tudja futtatni a stúdiót.
 
 1. Telepítsd és indítsd el a [legfrissebb kiadást](https://github.com/timoncool/YuE2-Studio/releases/latest). A `--headless` indítás elrejti az ablakot, csak az értesítési terület ikonja marad. A stúdió tíz perc tétlenség után leáll.
 2. Csatlakoztasd az ügynököt az MCP-kiszolgálóhoz:
@@ -239,7 +245,14 @@ A **Beállítások → Névjegy** alatt nyisd meg a **Hiba jelentése** lehetős
 
 Nyílt forráskódú programokat készítek és MI-kutatással foglalkozom. Munkám nagy része ingyenes és bárki számára elérhető. Az adományok segítenek, hogy továbbra is ezen dolgozhassak.
 
-**[Összes támogatási lehetőség](DONATE.md)** · [Egyszeri támogatás](https://dalink.to/nerual_dreming) · [Havi támogatás](https://boosty.to/neuro_art)
+<!-- donate:start -->
+<p>
+<a href="https://app.lava.top/products/b2b5622d-76aa-4f3f-a551-863974877dc5/46fa7e6f-7a34-4c7c-b171-fab47d03eae0?currency=USD"><img src=".github/donate/en-lava-button-7bb523e7.svg" alt="From any country, including China. One-time donation. Visa · Mastercard · Apple Pay · PayPal · JCB · Diners Club · Discover · PIX · SEPA · iDEAL / Wero · Bancontact · MB WAY · Mir · SBP" width="450"></a>&nbsp;&nbsp;<a href="https://boosty.to/neuro_art"><img src=".github/donate/en-boosty-button-024a53dd.svg" alt="From Russia, Belarus or CIS. Monthly subscription. Visa / Mastercard from any country (USD, EUR) · Russian cards (Mir) · SBP · SberPay" width="370"></a>
+</p>
+<p>
+<a href="DONATE.md"><b>Összes támogatási lehetőség</b></a> · <a href="https://timoncool.github.io/YuE2-Studio/donate.html">a weboldalon</a>
+</p>
+<!-- donate:end -->
 
 ## A GitHub-csillagok alakulása
 
@@ -252,6 +265,8 @@ Nyílt forráskódú programokat készítek és MI-kutatással foglalkozom. Munk
 </a>
 
 ## Licenc
+
+[A modellek licencei (angolul)](README.md#model-licenses)
 
 A stúdió és a yue2.cpp MIT-licencű. **A modellek nem.** A YuE2-3B és a YuE2 VAE súlyai a **CC BY-NC 4.0 licenc egyéni alkotóknak szóló engedélyével** használhatók ([MODEL_LICENSE](https://github.com/multimodal-art-projection/YuE/blob/main/MODEL_LICENSE), 2026. szeptember 16.). Magánszemélyek, önálló tartalomkészítők és zenészek ingyen használhatják a modellt; a zenét közzétehetik, eladhatják, licencelhetik vagy más módon hasznosíthatják, ha a felhasználás nem jogellenes, káros vagy megtévesztő. A súlyok üzleti felhasználásához a vállalatoknak a szerzők engedélye kell. A feldolgozáshoz használt SheetSage2 és a Mothersuperior dekóderadaptere **CC BY-NC 4.0**, az említett egyéni engedély nélkül.
 

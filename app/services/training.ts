@@ -20,6 +20,13 @@ export interface DatasetItem {
   style: string;
   lyrics: string;
   instrumental: boolean;
+  flash_meta?: {
+    language: string;
+    bpm: number | null;
+    keyscale: string;
+    timesignature: string;
+    abc: string;
+  };
   file: string;
   seconds: number;
   source: string;
@@ -96,14 +103,45 @@ export interface TrainingTrainer {
   installed: boolean;
   installed_version?: string | null;
   supports_native_bases?: boolean;
+  memory_recipe_fields?: RecipeField[];
   recipe_schema?: TrainerRecipeSchema;
   recipe_presets?: { id: string; label: CatalogueText; values: Recipe }[];
 }
 
 export type RunStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted';
 
+export type FlashRecordingTarget = 'lm' | 'dit';
+
+export interface FlashRecordingSettings {
+  target: FlashRecordingTarget;
+  rank?: number;
+  alpha?: number;
+  lr?: number;
+  wd?: number;
+  steps?: number;
+  save_every?: number;
+  pause_at?: number;
+  warmup?: number;
+  window?: number | null;
+  accum?: number;
+  chunk?: number;
+  depth?: number;
+  seed?: number;
+  holdout?: number;
+  stats_every?: number;
+  abc_dropout?: number;
+  score_every?: number;
+  score_window?: number;
+  lokr_dim?: number;
+  lokr_factor?: number;
+  adapter_type?: 'lora' | 'dora' | 'lokr';
+  soft?: boolean;
+  caption_filter?: string;
+}
+
 export interface TrainingRun {
   id: string;
+  flash_settings?: { profile: string; source?: 'recordings' | 'prompts'; settings: FlashRecordingSettings };
   rvc_voice_id?: string;
   /** The finished voice was trained but not installed: why. */
   install_error?: { code: string; error: string } | null;
@@ -119,6 +157,7 @@ export interface TrainingRun {
   trigger: string;
   recipe: Recipe;
   status: RunStatus;
+  code?: string | null;
   stage: string | null;
   stages: string[];
   steps: { step: number; loss: number; ar_kl?: number | null; step_ms?: number | null }[];
@@ -130,6 +169,7 @@ export interface TrainingRun {
   log?: string[];
   /** The step "train further" starts from, when the run can be continued. */
   resume_step?: number;
+  low_vram_retry_ready?: boolean;
   /** Why the run cannot be continued: a code the page translates. */
   resume_refused?: 'method' | 'prepared_gone' | 'no_checkpoint' | 'no_state' | 'no_run';
   continuations?: { from: number; to: number; at: string }[];
@@ -141,11 +181,14 @@ export interface TrainingRun {
   f32_path?: boolean;
 }
 
-/** The steps "train further" goes up to unless another number is typed: a run the studio closed on goes on to the
- *  steps it was started for, a finished or stopped one four checkpoints past where it goes on from. */
-export function continueTarget(run: Pick<TrainingRun, 'status' | 'recipe'>, from: number): number {
+/** Interrupted runs and scheduled Flash pauses keep the original goal if it is still ahead. */
+export function continueTarget(
+  run: Pick<TrainingRun, 'status' | 'recipe' | 'code' | 'engine' | 'flash_settings'>, from: number,
+): number {
   const planned = Number(run.recipe.steps);
-  if (run.status === 'interrupted' && Number.isInteger(planned) && planned > from) return planned;
+  const paused = run.status === 'cancelled' && run.code === 'flash_paused'
+    && run.engine === 'hotstep' && run.flash_settings?.source === 'recordings';
+  if ((run.status === 'interrupted' || paused) && Number.isInteger(planned) && planned > from) return planned;
   return from + Math.max(Number(run.recipe.save_every) || 1, 1) * 4;
 }
 
@@ -159,7 +202,13 @@ export interface TrainingState {
   pack: PackFile[];
   pack_ready: boolean;
   flash_trainer_ready?: boolean;
-  flash_limits?: { max_seconds: number; frames_per_second: number; dit_min_frames: number };
+  flash_limits?: {
+    max_seconds: number;
+    frames_per_second: number;
+    dit_min_frames: number;
+    recordings?: Partial<Record<FlashRecordingTarget, { ready: boolean; missing_bytes: number }>>;
+  };
+  flash_recording_download?: TrainingState['download'];
   trainer_weights_ready?: boolean;
   training_shared_weights_ready?: boolean;
   training_bases?: { id: string; label: string; bytes: number; installed: boolean; note: string; requires_native_bases?: boolean }[];
@@ -244,7 +293,7 @@ export function importDataset(files: File[]): Promise<Dataset> {
 
 export const revealDataset = (id: string) => call<void>(`/v1/training/datasets/${id}/reveal`, { method: 'POST' });
 
-export const updateItem = (id: string, item: string, patch: Partial<Pick<DatasetItem, 'title' | 'artist' | 'style' | 'lyrics' | 'instrumental'>>) =>
+export const updateItem = (id: string, item: string, patch: Partial<Pick<DatasetItem, 'title' | 'artist' | 'style' | 'lyrics' | 'instrumental' | 'flash_meta'>>) =>
   call<Dataset>(`/v1/training/datasets/${id}/items/${item}`, json('PATCH', patch));
 export const deleteItem = (id: string, item: string) => call<Dataset>(`/v1/training/datasets/${id}/items/${item}`, { method: 'DELETE' });
 
@@ -279,6 +328,15 @@ export const startFlashTraining = (dataset: Dataset, profile: string, settings: 
     dataset_id: dataset.id, name: dataset.name, flash: { profile, settings }, generate_from_prompts: confirmed,
   }));
 
+export const installFlashRecordings = (target: FlashRecordingTarget) =>
+  call<{ started: boolean }>(`/v1/training/hotstep-flash/install?recordings=${target}`, { method: 'POST' });
+export const cancelFlashRecordings = () =>
+  call<{ cancelled: boolean }>('/v1/training/pack/cancel?recordings=true', { method: 'POST' });
+export const startFlashRecordings = (dataset: Pick<Dataset, 'id' | 'name'>, profile: string, settings: FlashRecordingSettings) =>
+  call<TrainingRun>('/v1/training/hotstep-flash', json('POST', {
+    dataset_id: dataset.id, name: dataset.name, flash: { profile, source: 'recordings', settings }, generate_from_prompts: false,
+  }));
+
 export interface Sa3TrainingStatus {
   cuda: boolean;
   installable: boolean;
@@ -296,6 +354,8 @@ export const startSa3Training = (target: HotStepTrainingTarget, datasetId: strin
   call<TrainingRun>(`/v1/training/hotstep-${target}`, json('POST', { dataset_id: datasetId, name, settings }));
 export const cancelRun = (id: string) => call<void>(`/v1/training/runs/${id}/cancel`, { method: 'POST' });
 export const continueRun = (id: string, steps: number) => call<TrainingRun>(`/v1/training/runs/${id}/continue`, json('POST', { steps }));
+export const retryLowVram = (id: string) =>
+  call<TrainingRun>(`/v1/training/runs/${encodeURIComponent(id)}/continue`, json('POST', { retry_low_vram: true }));
 export const deleteRun = (id: string) => call<void>(`/v1/training/runs/${id}`, { method: 'DELETE' });
 export const listenCheckpoints = (id: string) =>
   call<{ playlist_id: string }>(`/v1/training/runs/${encodeURIComponent(id)}/checkpoints/listen`, { method: 'POST' });

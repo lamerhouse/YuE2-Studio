@@ -1,6 +1,8 @@
 import type { Language } from './translations';
 
 const en = {
+  styleFromFile: 'Style only from file…',
+  styleFromFileHint: 'Choose a saved JSON or YAML prompt. Lyrics, notes and voice will stay the same.',
   createTopP: 'Top-P (cumulative probability)',
   createTopK: 'Top-K (candidate count)',
   createCfgScale: 'CFG scale',
@@ -25,6 +27,8 @@ const en = {
 type CreateTextStrings = typeof en;
 
 const ru: CreateTextStrings = {
+  styleFromFile: 'Только стиль из файла…',
+  styleFromFileHint: 'Выберите сохранённый промпт JSON или YAML. Текст, ноты и голос останутся прежними.',
   createTopP: 'Top-P (суммарная вероятность)',
   createTopK: 'Top-K (число кандидатов)',
   createCfgScale: 'Коэффициент CFG',
@@ -47,6 +51,8 @@ const ru: CreateTextStrings = {
 };
 
 const zh: CreateTextStrings = {
+  styleFromFile: '仅从文件导入风格…',
+  styleFromFileHint: '选择已保存的 JSON 或 YAML 提示词文件。歌词、音符和人声将保持不变。',
   createTopP: 'Top-P（累积概率）',
   createTopK: 'Top-K（候选数量）',
   createCfgScale: 'CFG 系数',
@@ -69,6 +75,8 @@ const zh: CreateTextStrings = {
 };
 
 const ja: CreateTextStrings = {
+  styleFromFile: 'ファイルからスタイルのみ読み込む…',
+  styleFromFileHint: '保存した JSON または YAML のプロンプトを選択してください。歌詞、音符、歌声は変わりません。',
   createTopP: 'Top-P（累積確率）',
   createTopK: 'Top-K（候補数）',
   createCfgScale: 'CFG の強度',
@@ -91,6 +99,8 @@ const ja: CreateTextStrings = {
 };
 
 const ko: CreateTextStrings = {
+  styleFromFile: '파일에서 스타일만 가져오기…',
+  styleFromFileHint: '저장된 JSON 또는 YAML 프롬프트를 선택하세요. 가사, 음표, 목소리는 그대로 유지됩니다.',
   createTopP: 'Top-P(누적 확률)',
   createTopK: 'Top-K(후보 수)',
   createCfgScale: 'CFG 강도',
@@ -113,6 +123,8 @@ const ko: CreateTextStrings = {
 };
 
 const pt: CreateTextStrings = {
+  styleFromFile: 'Apenas o estilo do ficheiro…',
+  styleFromFileHint: 'Escolha um prompt guardado em JSON ou YAML. A letra, as notas e a voz não serão alteradas.',
   createTopP: 'Top-P (probabilidade acumulada)',
   createTopK: 'Top-K (número de candidatos)',
   createCfgScale: 'Escala CFG',
@@ -135,6 +147,8 @@ const pt: CreateTextStrings = {
 };
 
 const hu: CreateTextStrings = {
+  styleFromFile: 'Csak a stílus betöltése fájlból…',
+  styleFromFileHint: 'Válassz egy mentett JSON- vagy YAML-formátumú promptot. A dalszöveg, a hangjegyek és az énekhang változatlanok maradnak.',
   createTopP: 'Top-P (összegzett valószínűség)',
   createTopK: 'Top-K (jelöltek száma)',
   createCfgScale: 'CFG erőssége',
@@ -157,6 +171,8 @@ const hu: CreateTextStrings = {
 };
 
 const de: typeof en = {
+  styleFromFile: 'Nur Stil aus Datei laden…',
+  styleFromFileHint: 'Wähle einen gespeicherten JSON- oder YAML-Prompt. Songtext, Noten und Stimme bleiben unverändert.',
   createTopP: 'Top-P (kumulative Wahrscheinlichkeit)',
   createTopK: 'Top-K (Anzahl der Kandidaten)',
   createCfgScale: 'CFG-Skala',
@@ -178,7 +194,33 @@ const de: typeof en = {
   playlistCover_read: 'Das Cover-Bild konnte nicht gelesen werden.',
 };
 
+const sl: typeof en = {
+  styleFromFile: 'Samo slog iz datoteke…',
+  styleFromFileHint: 'Izberite shranjeni poziv v obliki JSON ali YAML. Besedilo, note in glas bodo ostali nespremenjeni.',
+  createTopP: 'Top-P (kumulativna verjetnost)',
+  createTopK: 'Top-K (število kandidatov)',
+  createCfgScale: 'Merilo CFG',
+  audioFormatWavFloat32: 'WAV (32-bitno s plavajočo vejico)',
+  samplerPingPong: 'Ping-pong',
+  samplerEuler: 'Euler',
+  sliderEngineDefault: 'Privzeto za pogon',
+  chooseStyleSuggestion: 'Izberite predlog',
+  replaySeedInvalid: 'Za seme vnesite nenegativno celo število.',
+  assistantRequestFailed: 'Pomočnik zahteve ni mogel dokončati.',
+  createModelCatalogueInvalid: 'Katalog modelov je vrnil neveljavne podatke.',
+  createStressMarkFailed: 'Znaka za naglas ni bilo mogoče vstaviti v besedilo.',
+  scoreNoVariants: 'Pri sestavljanju ni nastala nobena različica notnega zapisa.',
+  scoreInstrumentalFailed: 'Notnega zapisa ni bilo mogoče pretvoriti v instrumentalno različico.',
+  playlistCover_type: 'Uporabite sliko v enem od teh formatov: {formats}.',
+  playlistCover_size: 'Slika je lahko velika največ {maxMb} MB.',
+  playlistCover_unavailable: 'Urejanje slik ni na voljo.',
+  playlistCover_resizedSize: 'Slika naslovnice je po spremembi velikosti še vedno prevelika.',
+  playlistCover_read: 'Slike naslovnice ni bilo mogoče prebrati.',
+};
+
 const it: CreateTextStrings = {
+  styleFromFile: 'Solo lo stile da file…',
+  styleFromFileHint: 'Scegli un prompt JSON o YAML salvato. Testo, note e voce restano invariati.',
   createTopP: 'Top-P (probabilità cumulativa)',
   createTopK: 'Top-K (numero di candidati)',
   createCfgScale: 'Scala CFG',
@@ -200,4 +242,4 @@ const it: CreateTextStrings = {
   playlistCover_read: 'Impossibile leggere l\'immagine di copertina.',
 };
 
-export const createTextStrings: Record<Language, CreateTextStrings> = { en, ru, zh, ja, ko, pt, hu, de, it };
+export const createTextStrings: Record<Language | 'sl', CreateTextStrings> = { en, ru, zh, ja, ko, pt, hu, de, sl, it };

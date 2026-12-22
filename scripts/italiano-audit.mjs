@@ -29,7 +29,7 @@ const option = name => {
 const since = option('--since');
 const jsonOut = option('--json');
 
-const OTHER = ['ru', 'zh', 'ja', 'ko', 'pt', 'hu', 'de'];
+const OTHER = ['ru', 'zh', 'ja', 'ko', 'pt', 'hu', 'de', 'sl'];
 // Maps that are not interface text, or that never carry Italian by design.
 const NOT_UI = new Set([
   'services/issueReport.ts:ORDER', // GitHub issue form files; unknown languages use the English form

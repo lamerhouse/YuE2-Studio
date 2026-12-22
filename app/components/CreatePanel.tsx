@@ -1,4 +1,5 @@
 import samplingPresets from '../data/yue-sampling.json';
+import { yueTagChoice } from '../i18n/yueTagChoice';
 import { useQuery } from '@tanstack/react-query';
 import { flushSync } from 'react-dom';
 import { formatSize } from '../services/fileSize';
@@ -10,7 +11,7 @@ import { rvcApplyStrings } from '../i18n/rvcApply';
 import { voicesPageStrings } from '../i18n/voicesPage';
 import { rvcQuickStrings } from '../i18n/rvcQuick';
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { libraryChanged, queryClient, SELF_READ, useActivity, useAssistantStatus, useLibrarySongs, useOpenRouterSettings, useSetupStatus, setupStatusChanged, type ActivityEntry } from '../services/studioQueries';
+import { libraryChanged, queryClient, SELF_READ, useActivity, useAssistantStatus, useLibrarySongs, useOpenRouterSettings, useSetupStatus, setupStatusChanged, type ActivityEntry, type CatalogueModel } from '../services/studioQueries';
 import { hasSungLines, karaokeReason, recogniseLyricsFrom } from '../services/karaoke';
 import { ConfirmDialog } from './ConfirmDialog';
 import { enginePauseStrings } from '../i18n/enginePause';
@@ -100,11 +101,13 @@ import { UnitField } from './kit/UnitField';
 import { FIELD_CONTROL, FIELD_HINT_TEXT, FIELD_LABEL, FieldError, FieldLabel } from './kit/FieldLabel';
 import { generationHint, randomSeedPlaceholder } from '../i18n/generationHints';
 import { generationCount, generationSeedText, pinnedGenerationSeed, reuseGenerationSettings, savedSongDuration, validGenerationSeedInput, type ReuseSeedMode } from '../services/generationInputs';
-import { ArtistReferencePanel } from './ArtistReferencePanel';
+import { ArtistReferencePanel, canContinueSong } from './ArtistReferencePanel';
+import { LineTakePanel } from './LineTakePanel';
+import { recordingRange } from '../i18n/referenceRange';
 import type { YueArtistReference } from '../types';
 import { reuseSeedStrings } from '../i18n/songMenu';
 import { studioAdditions } from '../i18n/studioAdditions';
-import { SecondaryButton } from './kit/Buttons';
+import { PrimaryButton, SecondaryButton } from './kit/Buttons';
 import { Select } from './kit/Select';
 import { Segments } from './kit/Segments';
 import { SliderField } from './kit/SliderField';
@@ -112,10 +115,15 @@ import { Stepper } from './kit/Stepper';
 import { Disclosure } from './kit/Disclosure';
 import Combobox from './kit/Combobox';
 import { WorkProgress } from './WorkProgress';
-import { audioCppMiniMax, isMusicEngine, isProfileMusicEngine, miniMaxOutputFormat, profileMusicEngines, nativeGenerationSettings, savedMusicProfile, useNativeMusicProfiles } from '../services/nativeMusicProfiles';
+import { audioCppMiniMax, audioCppYueProfile, isMusicEngine, isProfileMusicEngine, miniMaxOutputFormat, profileMusicEngines, nativeGenerationSettings, savedMusicProfile, useNativeMusicProfiles } from '../services/nativeMusicProfiles';
 import { groupRecipes, recipeKey, recipeCatalogue, managedRecipe, preferredRoute, preferredVariant, recipeParameters, reuseRecipeInputs, invalidFields, fieldLabel, type RecipeRoute } from '../services/musicRecipes';
 import { MusicRecipeControls, RecipeAttribution, RecipePicker, RecipePromptExamples, RecipeScorePicker } from './MusicRecipeControls';
-import { recipeText, useSavedScore } from '../i18n/musicRecipes';
+import { durationLabels, FlashDuration, flashDurationDraft, supportsFlashDuration } from './FlashDuration';
+import { AudioYueCodes, audioYueCodesError } from './AudioYueCodes';
+import { FlashCompose } from './FlashCompose';
+import { ContinuationExit, FlashExtras, useFlashContinuation, useFlashExtra } from './FlashExtras';
+import { flashExtras } from '../i18n/flashExtras';
+import { hissReduction, recipeText, savedScoreStatus, useSavedScore } from '../i18n/musicRecipes';
 import { textEditorStrings } from '../i18n/textEditor';
 import { ExpandedTextEditor, type ExpandedTextField } from './ExpandedTextEditor';
 import { modelInstallPath } from './ModelRows';
@@ -146,6 +154,7 @@ export type CreateRequest =
 
 interface CreatePanelProps {
   onGenerate: (request: YueRequest) => void;
+  onGenerateFlashStream?: (request: YueRequest) => void;
   onCancelJob?: (jobId: string) => Promise<void>;
   onCancelAll?: () => void;
   musicEngine?: MusicEngine;
@@ -159,6 +168,7 @@ interface CreatePanelProps {
   queuedScoreComposition: React.RefObject<(() => void) | null>;
   initialData?: { song: Song; timestamp: number; seedMode?: ReuseSeedMode } | null;
   request?: CreateRequest | null;
+  onScoreEditorOpened?: (id: number) => void;
   playlists: Playlist[];
   onCreatePlaylist: (name: string, description: string) => Promise<Playlist | null>;
   /** The playlist new songs go into, which the list beside the form shows; empty for none. */
@@ -173,7 +183,8 @@ type EngineDefaults = Partial<Record<string, unknown>> & {
 
 type ProfileFiles = { backbone: string; vae: string; vae_decoder?: string | null; transcriber?: string | null };
 
-type SetupStatus = SetupChoice & {
+export type SetupStatus = SetupChoice & {
+  audio_tokenizer?: { ready: boolean; missing_bytes: number } | null;
   preset_defaults?: EngineDefaults;
   companion_supported?: boolean;
   music_pair_instance_id?: string;
@@ -192,6 +203,7 @@ type SetupStatus = SetupChoice & {
 };
 
 type ModelDownload = {
+  component_ids?: string[];
   id: string;
   status: 'downloading' | 'completed' | 'cancelled' | 'failed';
   downloaded_bytes: number;
@@ -248,7 +260,38 @@ const WORD_CHARACTER = /^[\p{L}\p{M}\p{N}'’]$/u;
 
 /** The style as it is sent: a trigger's comma with nothing after it goes. */
 const finishedStyle = (text: string) => text.trim().replace(/,$/, '').trimEnd();
+
+function validFlashScore(score: string, encoder: TextEncoder) {
+  if (encoder.encode(score).byteLength > 32768 || /\0|<\||<\/?abc>/.test(score)) return false;
+  let hasKey = false;
+  for (const raw of score.split('\n')) {
+    const line = raw.split('%', 1)[0].trim();
+    if (!hasKey) {
+      hasKey = line.startsWith('K:') && Boolean(line.slice(2).trim());
+      continue;
+    }
+    if (/^[A-Za-z]:/.test(line)) continue;
+    // The Flash server counts a complete bar on one line, outside annotations and inline fields.
+    let annotationEnd = '';
+    let hasNoteOrRest = false;
+    for (let i = 0; i < line.length; i++) {
+      const symbol = line[i];
+      if (annotationEnd) {
+        if (symbol === '\\') i++;
+        else if (symbol === annotationEnd) annotationEnd = '';
+      } else if (symbol === '"' || symbol === '!' || symbol === '+') {
+        annotationEnd = symbol;
+      } else if (symbol === '[' && line[i + 2] === ':' && /[A-Za-z]/.test(line[i + 1])) {
+        annotationEnd = ']';
+      } else if (/[A-Ga-gzZxX]/.test(symbol)) {
+        hasNoteOrRest = true;
+      } else if (symbol === '|' && hasNoteOrRest) return true;
+    }
+  }
+  return false;
+}
 const SEMANTIC_CODES_PER_SECOND = 25;
+const AUDIO_CPP_YUE_DEFAULT_SECONDS = 30;
 const MAX_DURATION_SECONDS = 600;
 /** 9000 semantic frames at 25 per second when the engine catalog is unavailable. */
 const DEFAULT_AUTO_DURATION_SECONDS = 360;
@@ -308,11 +351,14 @@ function ScoreSourceMenu({ existing, t, close, onPick, onClear }: {
   </div>;
 }
 
+type YueCodeDraft = { engine: MusicEngine; value: string; mode: 'prefix' | 'complete' };
+
 type ScoreUndo = {
   abc: string;
   opening: boolean;
   cover: ScoreCover | null;
-  semanticTokens: string;
+  codes?: YueCodeDraft;
+  clearedCodes: YueCodeDraft;
   compositionTitle: string;
   plans: ScoreVariant[];
   selectedPlan: number;
@@ -410,6 +456,22 @@ const samplingText = (value: unknown): SamplingText => {
   return text;
 };
 
+function invalidSamplingKeys(text: SamplingText, frameLimit?: number) {
+  const maxTokens = numberOrUndefined(text.max_tokens);
+  return SAMPLING_KEYS.filter(key => {
+    if (!text[key].trim()) return false;
+    const value = numberOrUndefined(text[key]);
+    if (value === undefined) return true;
+    if (key === 'temperature') return value < 0 || value > 5;
+    if (key === 'top_p') return value <= 0 || value > 1;
+    if (key === 'repetition_penalty') return value <= 0;
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return true;
+    if (key === 'top_k' || key === 'penalty_window') return value < 1;
+    if (frameLimit !== undefined && value > frameLimit) return true;
+    return key === 'min_tokens' && maxTokens !== undefined && value > maxTokens;
+  });
+}
+
 type HarmonyText = { identity: '' | 'root' | 'spelling'; strength: string; window: string; hold_limit: string; outside_bonus: string; section_strength: string; follow_lyrics: boolean };
 const HARMONY_NUMBERS = ['strength', 'window', 'hold_limit', 'outside_bonus', 'section_strength'] as const;
 const emptyHarmony = (): HarmonyText => ({ identity: '', strength: '', window: '', hold_limit: '', outside_bonus: '', section_strength: '', follow_lyrics: true });
@@ -455,8 +517,10 @@ const Card: React.FC<{
   fold?: string;
   foldedByDefault?: boolean;
   foldState?: [boolean, React.Dispatch<React.SetStateAction<boolean>>];
+  keepMounted?: React.ReactNode;
+  foldedContent?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ title, icon, actions, fold, foldedByDefault, foldState, children }) => {
+}> = ({ title, icon, actions, fold, foldedByDefault, foldState, keepMounted, foldedContent, children }) => {
   // a card folded by default is kept open by an "!id" entry in the same list, any other card is kept folded by its id
   const keptState = () => (fold ? (foldedByDefault ? !keptFolded().includes(`!${fold}`) : keptFolded().includes(fold)) : false);
   const localFoldState = useState(keptState);
@@ -494,7 +558,8 @@ const Card: React.FC<{
         )}
         {actions && <div className="flex items-center gap-1">{actions}</div>}
       </div>
-      {!folded && <div className="p-3">{children}</div>}
+      {keepMounted && <div hidden={folded} className="px-3 pt-3 empty:hidden">{keepMounted}</div>}
+      {(!folded || foldedContent) && <div className="p-3">{folded ? foldedContent : children}</div>}
     </div>
   );
 };
@@ -521,7 +586,7 @@ const AutoTextarea: React.FC<React.TextareaHTMLAttributes<HTMLTextAreaElement> &
 };
 
 /** Seven knobs of one autoregressive stage, each defaulting to the checkpoint. */
-const SamplingGrid: React.FC<{ value: SamplingText; defaults?: YueSampling; onChange: (value: SamplingText) => void; t: (key: never) => string; language: keyof typeof createTextStrings; maxTokensCap?: number; minTokensHint?: string }> = ({ value, defaults, onChange, t, language, maxTokensCap, minTokensHint }) => {
+const SamplingGrid: React.FC<{ value: SamplingText; defaults?: YueSampling; onChange: (value: SamplingText) => void; t: (key: never) => string; language: keyof typeof createTextStrings; maxTokensCap?: number; minTokensHint?: string; invalid?: (keyof YueSampling)[] }> = ({ value, defaults, onChange, t, language, maxTokensCap, minTokensHint, invalid }) => {
   const text = createTextStrings[language];
   const label: Record<keyof YueSampling, string> = {
     temperature: t('samplingTemperature' as never),
@@ -538,6 +603,7 @@ const SamplingGrid: React.FC<{ value: SamplingText; defaults?: YueSampling; onCh
         <Field key={key} label={label[key]} hint={key === 'min_tokens' ? minTokensHint : undefined}>
           <input
             value={value[key]}
+            aria-invalid={invalid?.includes(key) || undefined}
             onChange={event => onChange({ ...value, [key]: event.target.value })}
             placeholder={key === 'max_tokens' && maxTokensCap !== undefined ? asText(Math.min(Number(defaults?.max_tokens ?? maxTokensCap), maxTokensCap)) : asText(defaults?.[key])}
             inputMode="decimal"
@@ -551,7 +617,6 @@ const SamplingGrid: React.FC<{ value: SamplingText; defaults?: YueSampling; onCh
 
 const NO_ACTIVITY: ActivityEntry[] = [];
 const hotStepMiniMaxProfile = 'hotstep-minimax-music3';
-const audioCppYueProfile = 'yue2';
 const audioCppAceProfile = 'ace_step';
 const hotStepYueProfile = 'hotstep-yue2-q4-k-m';
 const hotStepAceProfile = 'hotstep-ace-step-1.5';
@@ -600,13 +665,18 @@ type CreateAction = { label: string; run: () => void };
 type CreateBlock = { kind: 'system' | 'wait' | 'field'; text: string; action?: CreateAction; second?: CreateAction; field?: string };
 
 /** The folded card each field of `goToField` lives in, opened first so the field is there to go to. */
-const FIELD_CARD: Record<string, string> = { parameters: 'native-settings', style: 'style', ace: 'ace-source', lyrics: 'lyrics', score: 'score' };
+const FIELD_CARD: Record<string, string> = {
+  parameters: 'native-settings', 'hoppou-strength': 'native-settings', 'fragment-song': 'native-settings',
+  'fragment-start': 'native-settings', 'fragment-end': 'native-settings', 'fragment-exit': 'native-settings',
+  'fragment-retry': 'native-settings', style: 'style', ace: 'ace-source', lyrics: 'lyrics', score: 'score',
+};
 
 /** Scrolls to a field of the form marked `data-create-field`, puts the cursor in it and flashes it twice; false when
  * the field is not on the form. */
 function goToField(field?: string): boolean {
   const find = () => (field ? document.querySelector<HTMLElement>(`[data-create-field="${field}"]`) : null);
-  if (!find() && field && FIELD_CARD[field]) flushSync(() => window.dispatchEvent(new CustomEvent('yue:unfold-card', { detail: FIELD_CARD[field] })));
+  const mounted = find();
+  if ((!mounted || mounted.closest('[hidden]')) && field && FIELD_CARD[field]) flushSync(() => window.dispatchEvent(new CustomEvent('yue:unfold-card', { detail: FIELD_CARD[field] })));
   const box = find();
   if (!box) return false;
   const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -622,7 +692,7 @@ function goToField(field?: string): boolean {
   return true;
 }
 
-export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJob, onCancelAll, musicEngine = 'local', onMusicEngineChange, onPairBadge, onOpenEngines, isGenerating, generationPaused = false, activeJobCount = 0, queueBusy = isGenerating || activeJobCount > 0, queuedScoreComposition, initialData, request, playlists, onCreatePlaylist, playlistId, onChoosePlaylist }) => {
+export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onGenerateFlashStream, onCancelJob, onCancelAll, musicEngine = 'local', onMusicEngineChange, onPairBadge, onOpenEngines, isGenerating, generationPaused = false, activeJobCount = 0, queueBusy = isGenerating || activeJobCount > 0, queuedScoreComposition, initialData, request, onScoreEditorOpened, playlists, onCreatePlaylist, playlistId, onChoosePlaylist }) => {
   const { t, language, songCount } = useI18n();
   const createLocale = createTextStrings[language];
   const cfgScaleLabel = language === 'en' ? t('cfgScale') : createLocale.createCfgScale;
@@ -688,9 +758,37 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const recipes = groupRecipes(native.audioProfiles, native.hotstepProfiles, native.acemusicProfiles, native.bridgeProfiles);
   const recipeFamily = recipe && recipes.get(recipeKey(recipe));
   const recipeRoute = recipeFamily?.routes.find(route => route.engine === nativeEngine && route.profiles.some(profile => profile.id === native.selectedId));
-  const parameters = recipe && recipeParameters(recipe, native.settings.parameters);
-  const invalidRecipeFields = recipe && parameters ? invalidFields(recipe, parameters, native.profile?.adapters ?? []) : [];
+  const flashDuration = recipe && supportsFlashDuration(recipe);
+  const savedDraft = native.settings.parameters ?? {};
+  const flash = useFlashExtra(nativeEngine, native);
+  const extraInstalling = flash && !flash.baseReady;
+  const hoppou = flash?.extra.id === 'hoppou_v3' ? flash.extra : undefined;
+  const recipeDraft = flashDuration ? flashDurationDraft(savedDraft, native.settings.duration_seconds) : savedDraft;
+  const parameters = recipe && recipeParameters(recipe, recipeDraft);
+  const continuation = useFlashContinuation(nativeEngine, native, flash, parameters);
+  const recipeAutoDuration = parameters?.auto_duration === true;
+  const recipeAdapters = native.profile?.adapters ?? [];
+  const invalidRecipeFields = recipe && parameters ? invalidFields(recipe, parameters, recipeAdapters) : [];
   const recipeInstall = recipe && (nativeEngine === 'hotstep' || managedRecipe(nativeEngine)) && modelInstallPath(nativeEngine, native.profile?.install_path);
+  const hotstepCatalogue = '/v1/music/native/hotstep/profiles';
+  const filter = nativeEngine === 'hotstep' && recipe?.family === 'ace_music' && native.profile?.installable === true
+    && recipeInstall === `/v1/music/native/hotstep/${native.profile.id}/install` ? native.profile.hissyfilter : undefined;
+  const filterMissing = filter?.ready === false && Number.isSafeInteger(filter.missing_bytes) && filter.missing_bytes >= 0;
+  const filterInstalling = filterMissing && native.profile?.installing === true && native.profile.missing?.length === 0;
+  const offlineAdapter = recipe?.adapter_runtime === 'flash-corpus' && Boolean(parameters?.adapter);
+  const refreshAfterFilter = useEffectEvent(native.refresh);
+  useEffect(() => {
+    if (!filterInstalling) return;
+    // Only a new catalogue read can confirm cancellation or failure, not a cached idle row.
+    const cache = queryClient.getQueryCache();
+    const queryKey = ['catalogue', hotstepCatalogue];
+    return cache.subscribe(event => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual ||
+        event.query !== cache.find({ queryKey, exact: true })) return;
+      const row = queryClient.getQueryData<{ models: CatalogueModel[] }>(queryKey)?.models.find(item => item.id === native.selectedId);
+      if (row?.ready && !row.installing && row.hissyfilter?.ready === false) refreshAfterFilter();
+    });
+  }, [filterInstalling, native.selectedId]);
   const nativeSets = musicEngine === 'acestep-cpp' || musicEngine === 'minimaxmusic-cpp';
   const audioCppYue = audioCpp && native.profile?.id === audioCppYueProfile;
   const audioCppAce = audioCpp && native.profile?.id === audioCppAceProfile;
@@ -699,9 +797,24 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const hotstepMiniMax = nativeEngine === 'hotstep' && native.profile?.id === hotStepMiniMaxProfile;
   const hotstepAce = nativeEngine === 'hotstep' && native.profile?.id === hotStepAceProfile;
   const hotstepYue = nativeEngine === 'hotstep' && native.profile?.id === hotStepYueProfile;
-  const [semanticTokens, setSemanticTokens] = useState('');
-  const dualGuidance = hotstepYue && native.profile?.lyrics_guidance === true && !semanticTokens.trim();
+  const [planFollowTags, setPlanFollowTags] = useState(false);
+  const tagChoice = yueTagChoice[language];
   const packedYue = audioCppYue || hotstepYue;
+  const [codes, setCodes] = useState<YueCodeDraft>();
+  const currentCodes = codes?.engine === musicEngine ? codes : undefined;
+  const semanticTokens = currentCodes?.value ?? '';
+  const audioMode = currentCodes?.mode ?? 'prefix';
+  const setSemanticTokens = (value: string) => setCodes({ engine: musicEngine, value, mode: audioMode });
+  const packedTokens = packedYue && /\P{White_Space}/u.test(semanticTokens) ? semanticTokens : '';
+  const audioComplete = audioCppYue && audioMode === 'complete' && !!packedTokens;
+  useEffect(() => {
+    if (codes && (codes.engine !== musicEngine || (native.profile && !packedYue))) {
+      setCodes(undefined);
+    }
+  }, [codes, musicEngine, packedYue, native.profile]);
+  const audioPerformance = audioCppYue && !audioComplete;
+  const dualGuidance = audioCppYue || (hotstepYue && native.profile?.lyrics_guidance === true && !packedTokens);
+  const lyricsControl = audioCppYue ? 'lyrics_guidance_scale' : 'cfg_lyrics';
   const hotstep = nativeEngine === 'hotstep' && native.profile?.id === 'heartmula-mulacover' && !recipe;
   const [hotstepHeartDraft, setHotstepHeartDraft] = useState<HotStepSa3Draft>({});
   const [hotstepSa3Draft, setHotstepSa3Draft] = useState<HotStepSa3Draft>({});
@@ -741,11 +854,14 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     guidance_scale: { min: 0, exclusive: true },
   } as const;
   const controlRanges: Record<string, { min: number; max?: number; integer?: boolean; exclusive?: boolean }> = recipe ? {
-    duration_seconds: { min: recipe.min_seconds, max: recipe.max_seconds },
+    ...(!recipeAutoDuration && { duration_seconds: { min: recipe.min_seconds, max: recipe.max_seconds } }),
     seed: { min: -1, max: 0xffffffff, integer: true },
-  } : audioCppAce ? packedAceRanges : dualGuidance ? { cfg_lyrics: { min: 0, max: 20 } } : {};
+  } : audioCppAce ? packedAceRanges : {
+    ...(packedYue && !audioComplete && { duration_seconds: packedAceRanges.duration_seconds }),
+    ...(dualGuidance && { [lyricsControl]: { min: 0, max: 20 } }),
+  };
   const invalidControls = Object.entries(controlRanges).flatMap(([key, range]) => {
-    const value = native.settings[key as keyof typeof packedAceRanges | 'cfg_lyrics'];
+    const value = native.settings[key as keyof typeof packedAceRanges | typeof lyricsControl];
     if (value === undefined || value.trim() === '') return [];
     const number = Number(value);
     const valid = Number.isFinite(number)
@@ -762,7 +878,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       ? [['lm_seed', nativeStrings.lmSeed], ['lm_cfg', t('lmCfgScale')], ['lm_top_k', lmTopKLabel],
          ['dit_cfg', `DiT ${cfgScaleLabel}`], ['fade_in', t('fadeInLabel')], ['fade_out', t('fadeOutLabel')]] as const
       : [['guidance_scale', 'CFG']] as const),
-    ...(dualGuidance ? [['cfg_lyrics', `CFG · ${t('lyrics')}`]] as const : []),
+    ...(dualGuidance ? [[lyricsControl, `CFG · ${t('lyrics')}`]] as const : []),
   ] as const;
   const provider = useOpenRouterSettings<{ configured: boolean }>();
   const configured = provider.data?.configured === true;
@@ -1113,13 +1229,29 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const seedProblem = invalidLmSeed || invalidSoundSeed
     ? createButtonStrings[language].checkFields(`${tt(invalidLmSeed ? 'lmSeedYue' : 'noiseSeed')} (−1, 0–${Number.MAX_SAFE_INTEGER})`) : null;
   const [artistReference, setArtistReference] = useState<YueArtistReference | null>(null);
+  function referenceProblem() {
+    if (!artistReference) return null;
+    const messages = recordingRange[language];
+    if (!artistLibrary.data || artistLibrary.isError)
+      return { text: messages.libraryUnavailable };
+    const source = artistLibrary.data.find(song => song.id === artistReference.song_id);
+    if (!source)
+      return { text: formCardStrings[language].missingSong, action: { label: t('remove'), run: () => setArtistReference(null) } };
+    const referenceSetup = setupQuery.isError ? undefined : setupQuery.data;
+    if (canContinueSong(source, referenceSetup)) return null;
+    const needsTokenizer = source.ditModel === 'imported-audio' && !referenceSetup?.audio_tokenizer?.ready;
+    return { text: needsTokenizer ? messages.notReady : messages.sourceUnavailable };
+  }
   const artistLibrary = useLibrarySongs(Boolean(yue && artistReference));
   const [compositionTitle, setCompositionTitle] = useState('');
-  const compositionLocked = !recipe?.abc && Boolean(semanticTokens.trim());
+  const compositionLocked = audioCppYue ? audioComplete
+    : !recipe?.abc && Boolean(hotstepYue ? packedTokens : semanticTokens.trim());
   const [saveMenuOpen, setSaveMenuOpen] = useState(false);
   const [takeChoiceOpen, setTakeChoiceOpen] = useState(false);
   const [abcSampling, setAbcSampling] = useState<SamplingText>(() => keptFields(kept.abcSampling, emptySampling()));
   const [semanticSampling, setSemanticSampling] = useState<SamplingText>(() => keptFields(kept.semanticSampling, emptySampling()));
+  const [audioAbcSampling, setAudioAbcSampling] = useState<SamplingText>(emptySampling);
+  const [audioSemanticSampling, setAudioSemanticSampling] = useState<SamplingText>(emptySampling);
   const [harmony, setHarmony] = useState<HarmonyText>(() => {
     const value = keptFields(kept.harmony, emptyHarmony());
     return value.identity === '' || value.identity === 'root' || value.identity === 'spelling' ? value : { ...value, identity: '' };
@@ -1389,7 +1521,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const [cancellingRecogniser, setCancellingRecogniser] = useState(false);
   const composeRun = useRef<AbortController | null>(null);
   const [continueCommand, setContinueCommand] = useState(false);
-  const [editorOpen, setEditorOpen] = useState(false);
   const [bedOpen, setBedOpen] = useState(false);
   const [backingSongId, setBackingSongId] = useState('');
   const backingLabel = {
@@ -1398,6 +1529,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     ja: 'ライブラリの伴奏に歌を重ねる', ko: '라이브러리 반주에 노래 얹기',
     hu: 'Éneklés könyvtári kíséretre',
     de: 'Über eine Begleitspur aus der Bibliothek singen',
+    sl: 'Petje na spremljavo iz knjižnice',
     it: 'Canta su una base della libreria',
   }[language];
   const [bedBpm, setBedBpm] = useState('100');
@@ -1427,7 +1559,17 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const [midiCover, setMidiCover] = useState<{ name: string; data: string } | null>(null);
   const [midiScore, setMidiScore] = useState<File | null>(null);
   const promptFile = useRef<HTMLInputElement | null>(null);
+  const styleFile = useRef<HTMLInputElement | null>(null);
+  const [styleFileInvalid, setStyleFileInvalid] = useState(false);
   const promptRead = useRef(0);
+  const pendingStyleRead = useRef<number | null>(null);
+  const resetStyleImport = useCallback(() => {
+    pendingStyleRead.current = null;
+    setStyleFileInvalid(false);
+  }, []);
+  useLayoutEffect(() => () => {
+    pendingStyleRead.current = null;
+  }, [musicEngine, mode, coverSongId, coverFile, initialData?.timestamp, style]);
   const scoreFile = useRef<HTMLInputElement | null>(null);
   const midiScoreFile = useRef<HTMLInputElement | null>(null);
   const audioFile = useRef<HTMLInputElement | null>(null);
@@ -1577,10 +1719,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       setCancellingRecogniser(false);
     }
   };
-  const effectiveCot: YueCot = recipe?.abc ? 'full' : cot || (defaults.cot as YueCot) || 'full';
+  const effectiveCot: YueCot = audioComplete ? 'off' : recipe?.abc ? 'full' : cot || (!audioCppYue && defaults.cot as YueCot) || 'full';
   const hasScore = Boolean(abc.trim());
   const scoreDisabled = effectiveCot === 'off';
-  const checkScoreEnabled = (yue || packedYue) && !scoreDisabled && hasScore;
+  const checkScoreEnabled = (yue || packedYue) && !scoreDisabled && hasScore && !(hotstepYue && packedTokens);
   useEffect(() => {
     if (!checkScoreEnabled) return;
     const controller = new AbortController();
@@ -1615,6 +1757,12 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const scoreBusy = composing || waitingToCompose !== null || bedBusy || melodyReading || assisting === 'score'
     || (currentScoreFix !== null && currentScoreFix.error === undefined);
   const scoreEditsDisabled = compositionLocked || scoreBusy;
+  const audioPlanning = audioPerformance && !scoreDisabled && !hasScore && !scoreEditsDisabled;
+  const invalidPlan = audioPlanning ? invalidSamplingKeys(audioAbcSampling) : [];
+  const audioDuration = numberOrUndefined(native.settings.duration_seconds ?? '') ?? AUDIO_CPP_YUE_DEFAULT_SECONDS;
+  const audioFrameLimit = Math.round(audioDuration * SEMANTIC_CODES_PER_SECOND);
+  const codesError = packedYue ? audioYueCodesError(semanticTokens, audioMode, audioFrameLimit, language) : '';
+  const invalidPerformance = audioPerformance ? invalidSamplingKeys(audioSemanticSampling, audioFrameLimit) : [];
   const continueUnavailable = !yue;
   const continueDisabled = scoreEditsDisabled || continueUnavailable || !ready || !hasScore || scoreDisabled;
   const variantLimit = Math.min(maxBatch, 9);
@@ -1809,13 +1957,18 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   }, [abc, style, lyrics, effectiveCot, yue]);
 
   const replaceScore = (value: string, keepOrigin = false, fix?: { removed?: number; added?: string[] }, importedMidi?: ArrayBuffer | null) => {
-    setScoreUndo({ abc, opening: scoreOpening, cover: scoreCover, semanticTokens, compositionTitle, plans, selectedPlan, origin: scoreOrigin,
+    const clearedCodes = { engine: musicEngine, value: '', mode: audioMode };
+    setScoreUndo({ abc, opening: scoreOpening, cover: scoreCover, codes: currentCodes, clearedCodes,
+      compositionTitle, plans, selectedPlan, origin: scoreOrigin,
       attachment: { draftId: scoreDoc.draftId, midi: scoreDoc.midi }, fix: fix && { abc: value, ...fix } });
     setAbc(value, importedMidi === undefined ? undefined : { draftId: newDraftToken(), midi: importedMidi });
-    if (!keepOrigin) setScoreCover(null);
+    if (!keepOrigin) {
+      resetStyleImport();
+      setScoreCover(null);
+    }
     setScoreOpening(keepOrigin && scoreOpening);
     setScoreOrigin(null);
-    setSemanticTokens('');
+    setCodes(latest => latest === codes ? clearedCodes : latest);
     setCompositionTitle('');
     setPlans([]);
     setSelectedPlan(0);
@@ -1828,7 +1981,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     setAbc(scoreUndo.abc, scoreUndo.attachment);
     setScoreOpening(scoreUndo.opening);
     setScoreCover(scoreUndo.cover);
-    setSemanticTokens(scoreUndo.semanticTokens);
+    // Even typing and clearing again is a separate draft, not part of the score replacement.
+    if (currentCodes === scoreUndo.clearedCodes) setCodes(scoreUndo.codes);
     setCompositionTitle(scoreUndo.compositionTitle);
     setPlans(scoreUndo.plans);
     setSelectedPlan(scoreUndo.selectedPlan);
@@ -1839,15 +1993,45 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
 
   // What the editor opens on, taken once the draft record is read and every earlier write of this tab has landed:
   // Apply only goes through while the score still has this identity.
-  const [editorBase, setEditorBase] = useState<(EditorBase & { midi: ArrayBuffer | null }) | null>(null);
+  const [editor, setEditor] = useState<{
+    opening: { requestId: number | undefined } | null;
+    base: (EditorBase & { midi: ArrayBuffer | null }) | null;
+  } | null>(null);
+  const editingScore = editor?.opening === null;
   const openScoreEditor = () => {
+    if (editingScore) return;
     cancelCoverRead();
-    void (async () => {
-      const base = await scoreSession.base();
-      setEditorBase({ ...base, midi: scoreSession.getView().midi });
-      setEditorOpen(true);
-    })();
+    setEditor({ opening: { requestId: request?.id }, base: null });
   };
+  const superseded = editor?.opening && editor.opening.requestId !== request?.id;
+  const editorBase = superseded ? null : editor?.base;
+  const editorOpen = Boolean((yue || packedYue || recipe?.abc) && editorBase && !compositionLocked);
+
+  useEffect(() => {
+    if (!editor) return;
+    if (superseded) {
+      setEditor(current => current === editor ? null : current);
+      return;
+    }
+    if (editor.base) return;
+    let active = true;
+    void scoreSession.base().then(base => {
+      if (!active) return;
+      const midi = scoreSession.getView().midi;
+      setEditor(current => current === editor ? { ...editor, base: { ...base, midi } } : current);
+    });
+    return () => { active = false; };
+  }, [editor, scoreSession, superseded]);
+
+  useLayoutEffect(() => {
+    if (!editorOpen) {
+      if (editor?.opening === null) setEditor(null);
+      return;
+    }
+    if (!editor?.opening) return;
+    setEditor(current => current === editor ? { ...editor, opening: null } : current);
+    if (request?.kind === 'score' && request.edit) onScoreEditorOpened?.(request.id);
+  }, [editor, editorOpen, request, onScoreEditorOpened]);
 
   const repairScore = async () => {
     if (!currentScoreCheck || scoreEditsDisabled || !currentScoreCheck.problem.fixable) return;
@@ -1874,6 +2058,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
 
   /** Fills the form from a stored request: a reused track, a file, an example. */
   const applyRequest = useCallback((request: Record<string, unknown>, title?: string, coverTitle?: string, source?: 'file' | 'song') => {
+    setPlanFollowTags(false);
     const restoreBatch = source === 'file';
     setArtistReference(null);
     cancelCoverRead();
@@ -1915,7 +2100,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     setLmSeed(storedLmSeed);
     setSeed(storedSeed);
     setRandomizeSeed(!storedLmSeed && !storedSeed);
-    setSemanticTokens(typeof request.semantic_tokens === 'string' ? request.semantic_tokens : '');
+    setCodes(typeof request.semantic_tokens === 'string'
+      ? { engine: 'local', value: request.semantic_tokens, mode: 'prefix' } : undefined);
     setCompositionTitle(title || '');
     setAbcSampling(samplingText(request.abc_sampling));
     setSemanticSampling(samplingText(request.semantic_sampling));
@@ -1926,7 +2112,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     setBackingSongId(typeof request.backing_song_id === 'string' ? request.backing_song_id : '');
     setFadeIn(request.fade_in ? asText(request.fade_in) : '');
     setFadeOut(request.fade_out ? asText(request.fade_out) : '');
-    setLyricTiming(request.lyric_timing !== false);
+    if (typeof request.lyric_timing === 'boolean') setLyricTiming(request.lyric_timing);
     setRealaudio(request.companion_scale === undefined ? 'auto' : request.companion_scale === 0 ? 'off' : 'on');
     if (request.mp3_bitrate !== undefined) setMp3Bitrate(asText(request.mp3_bitrate));
     if (request.output_format === 'mp3' || request.output_format === 'flac' || request.output_format === 'wav32') setFormat(request.output_format);
@@ -1942,6 +2128,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     appliedReuse.current = initialData.timestamp;
     reuseTargets.current = new Set();
     promptRead.current += 1;
+    setStyleFileInvalid(false);
     cancelCoverRead();
     setFileProblem(null);
     const song = initialData.song;
@@ -1955,6 +2142,14 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       : 'input_abc' in settings && !settings.input_abc ? archivedScore : null);
     const length = savedSongDuration(settings, song.durationSeconds);
     if (length !== undefined) settings.duration_seconds = length;
+    const profile = isProfileMusicEngine(song.ditModel) ? savedMusicProfile(song.ditModel, song.lmModel, settings) : undefined;
+    const reuseAudioYue = song.ditModel === 'audio.cpp' && profile === audioCppYueProfile;
+    setAudioAbcSampling(samplingText(reuseAudioYue ? settings.abc_sampling : undefined));
+    setAudioSemanticSampling(samplingText(reuseAudioYue ? settings.semantic_sampling : undefined));
+    const reuseComplete = reuseAudioYue && settings.parameters && typeof settings.parameters === 'object'
+      && 'semantic_mode' in settings.parameters && settings.parameters.semantic_mode === 'complete'
+      && typeof settings.semantic_tokens === 'string' && /\P{White_Space}/u.test(settings.semantic_tokens);
+    setCodes(undefined);
     if (isProfileMusicEngine(song.ditModel) || song.ditModel === 'openrouter') {
       if (isProfileMusicEngine(song.ditModel)) {
         if (song.ditModel === 'acestep-cpp') {
@@ -1969,7 +2164,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
             typeof entry?.scale === 'number' ? { ...entry, dit_scale: entry.scale } : entry) }));
         }
         if (song.ditModel === 'minimaxmusic-cpp') setMiniMaxAdapters(usesFromSettings(settings));
-        const profile = savedMusicProfile(song.ditModel, song.lmModel, settings);
         if (settings.recipe) {
           composeRun.current?.abort();
           resetScoreVariants();
@@ -1978,7 +2172,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
           setScoreCover(null);
           setSemanticTokens('');
         }
-        if (profile === audioCppYueProfile || profile === hotStepYueProfile) {
+        setPlanFollowTags(song.ditModel === 'hotstep' && profile === hotStepYueProfile && !!settings.parameters
+          && typeof settings.parameters === 'object' && 'plan_follow_tags' in settings.parameters
+          && settings.parameters.plan_follow_tags === true);
+        if (reuseAudioYue || (song.ditModel === 'hotstep' && profile === hotStepYueProfile)) {
           composeRun.current?.abort();
           resetScoreVariants();
           setAbc(typeof settings.abc === 'string' ? settings.abc : '');
@@ -1986,9 +2183,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
           setScoreCover(typeof settings.cover_of === 'string' && settings.cover_of
             ? song.derived?.fromTitle ? { title: song.derived.fromTitle } : { songId: settings.cover_of } : null);
           setCot(settings.cot === 'off' || settings.cot === 'melody' || settings.cot === 'full' ? settings.cot : '');
-          setSemanticTokens(typeof settings.semantic_tokens === 'string' ? settings.semantic_tokens : '');
+          setCodes({ engine: song.ditModel, mode: reuseComplete ? 'complete' : 'prefix',
+            value: typeof settings.semantic_tokens === 'string' ? settings.semantic_tokens : '' });
           setCompositionTitle(song.title);
-          setSemanticSampling(samplingText(settings.semantic_sampling));
+          if (!reuseAudioYue) setSemanticSampling(samplingText(settings.semantic_sampling));
         }
         if (profile === magentaModel) setMagentaOptions(restoreMagentaOptions(settings.magenta));
         if (profile === miDashengModel) setScene(restoreMiDashengPrompt(settings.midasheng));
@@ -2007,9 +2205,11 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
           abc: typeof settings.abc === 'string' ? settings.abc : '',
         });
         reuseTargets.current.add(JSON.stringify([song.ditModel, profile ?? '']));
-        native.restore(song.ditModel, profile ?? '', settings);
+        // Subsecond renders get their length from the draft, not the editable performance duration.
+        native.restore(song.ditModel, profile ?? '', reuseAudioYue ? { ...settings, semantic_tokens: undefined } : settings);
         if (profile) pair.select();
       } else {
+        setPlanFollowTags(false);
         const model = typeof settings.model === 'string' ? settings.model : '';
         changeMusicModel(model);
         if (model) {
@@ -2049,6 +2249,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const lyricsProfilePending = lyricsProfileMissing && (native.loading || native.error);
   useEffect(() => {
     if (!request || appliedRequest.current === request.id) return;
+    // Leave the current score and its draft revision intact until MidiEditor confirms close.
+    if (request.kind === 'score' && request.edit && editingScore) return;
     if (request.kind === 'lyrics' && lyricsProfilePending) return;
     appliedRequest.current = request.id;
     if (request.kind !== 'cross-model-cover') setCrossCover(null);
@@ -2058,6 +2260,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       else setPendingLyrics({ text: request.text });
       return;
     }
+    resetStyleImport();
     setPendingLyrics(null);
     if (request.kind === 'cross-model-cover') {
       cancelCoverRead();
@@ -2148,13 +2351,14 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     }
     // The request uses the form state and actions from the render that received it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [request, lyricsProfilePending, lyricsProfileMissing]);
+  }, [request, lyricsProfilePending, lyricsProfileMissing, editingScore]);
 
   const clearDraft = () => {
     setCrossCover(null);
     cancelCoverRead();
     composeRun.current?.abort();
     promptRead.current += 1;
+    setStyleFileInvalid(false);
     setFileProblem(null);
     setResingFrom(null);
     typeName('');
@@ -2162,6 +2366,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     setSkipRecipeVocals(false);
     setInactiveScore(null);
     setStyle(''); setLyrics(''); setAbc(''); setCot('');
+    setPlanFollowTags(false);
     setScoreOpening(false);
     setScoreCover(null);
     setMagentaOptions({});
@@ -2183,6 +2388,11 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     clearDraft();
     setTakeChoiceOpen(false);
     if (nativeEngine) native.resetSettings();
+    if (audioCppYue) {
+      setAudioAbcSampling(emptySampling());
+      setAudioSemanticSampling(emptySampling());
+    }
+    setCodes(undefined);
     if (!yue) return;
 
     instrumentalRun.current += 1;
@@ -2202,19 +2412,23 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     resetParameters();
   };
 
-  /** The settings back to their defaults; `keepChoices` (a new prompt) leaves the length and the file format the
-   *  user keeps for every song. */
+  /** A new prompt keeps the user's length, file format and lyric timing. */
   const resetParameters = (keepChoices = false) => {
-    if (!keepChoices) { chooseDuration(String(DEFAULT_DURATION_SECONDS)); chooseFormat('flac'); }
+    if (!keepChoices) {
+      chooseDuration(String(DEFAULT_DURATION_SECONDS));
+      chooseFormat('flac');
+      setLyricTiming(true);
+    }
     setLmBatch(''); setSynthBatch(''); setSteps(''); setSolver(''); setCfgScale('');
     setRandomizeSeed(true); setLmSeed(''); setSeed(''); setSemanticTokens('');
     setAbcSampling(emptySampling()); setSemanticSampling(emptySampling()); setHarmony(emptyHarmony());
     setMp3Bitrate('320');
-    setTranspose('0'); setVocalsOnly(false); setLyricTiming(true); setRealaudio('auto');
+    setTranspose('0'); setVocalsOnly(false); setRealaudio('auto');
     setBackingSongId('');
   };
 
   const loadExample = (id?: string) => {
+    resetStyleImport();
     const example = (id && EXAMPLES.find(entry => entry.id === id)) || randomExample();
     applyRequest({ style: example.style, lyrics: example.lyrics, cot: example.cot, abc: example.abc }, example.title);
     setExamplesOpen(false);
@@ -2233,7 +2447,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     if (!forFile && yue && artistReference) request.artist_reference = artistReference;
     if (abc.trim() && effectiveCot !== 'off') request.abc = abc.trim();
     if (abc.trim() && effectiveCot !== 'off' && !semanticTokens.trim() && Number(transpose) !== 0) request.transpose = Number(transpose);
-    if (abc.trim() && effectiveCot !== 'off' && !lyricTiming) request.lyric_timing = false;
+    if (yue && !lyricTiming) request.lyric_timing = false;
     if (companionSupported && realaudio !== 'auto') request.companion_scale = realaudio === 'on' ? 1 : 0;
     if (vocalsOnly) request.vocals_only = true;
     const fadeInValue = numberOrUndefined(fadeIn);
@@ -2295,11 +2509,32 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       if (read !== promptRead.current) return;
       const parsed = parseRequestFile(file.name, text);
       applyRequest(parsed, requestFileTitle(file.name, parsed), undefined, 'file');
+      setStyleFileInvalid(false);
       setFileProblem(null);
       setError(null);
     } catch {
       if (read !== promptRead.current) return;
       setFileProblem({ field: 'prompt', text: t('promptFileInvalid') });
+    }
+  };
+
+  const openStyle = async (file: File) => {
+    const read = ++promptRead.current;
+    pendingStyleRead.current = read;
+    const current = () => read === promptRead.current && read === pendingStyleRead.current;
+    try {
+      const text = await file.text();
+      if (!current()) return;
+      const { style } = parseRequestFile(file.name, text);
+      const value = typeof style === 'string' && finishedStyle(style);
+      if (!value) {
+        setStyleFileInvalid(true);
+        return;
+      }
+      setStyle(value);
+      setStyleFileInvalid(false);
+    } catch {
+      if (current()) setStyleFileInvalid(true);
     }
   };
 
@@ -2882,39 +3117,59 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     const timer = window.setInterval(() => setDescribeElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
     return () => window.clearInterval(timer);
   }, [describing]);
-  const descriptionRun = useRef<AbortController | null>(null);
+  const descriptionRun = useRef<{ controller: AbortController; deadline: number } | null>(null);
+  const cancelDescription = () => {
+    const run = descriptionRun.current;
+    if (!run) return;
+    descriptionRun.current = null;
+    window.clearTimeout(run.deadline);
+    run.controller.abort();
+  };
+  const stopWaiting = () => {
+    cancelDescription();
+    setDescribing(false);
+  };
   React.useLayoutEffect(() => {
     setDescribing(false);
-    return () => {
-      descriptionRun.current?.abort();
-      descriptionRun.current = null;
-    };
+    return cancelDescription;
   }, [coverSongId, coverFile, mode, lyrics, style, describeQuality]);
   const describeByEar = async () => {
     if (descriptionRun.current || (!coverSongId && !coverFile)) return;
-    const run = new AbortController();
-    descriptionRun.current = run;
+    const controller = new AbortController();
+    const minutes = describeQuality === 'fast' ? 5 : 8;
+    const deadline = window.setTimeout(() => {
+      if (descriptionRun.current?.controller !== controller) return;
+      stopWaiting();
+      setError(failText.describeTimeout.replace('{minutes}', String(minutes)));
+    }, minutes * 60_000);
+    descriptionRun.current = { controller, deadline };
     setDescribeElapsed(0);
     setDescribing(true);
     setError(null);
     try {
       let response: Response;
       if (coverSongId) {
-        response = await fetch(`/v1/library/songs/${encodeURIComponent(coverSongId)}/describe-style?quality=${describeQuality}`, { method: 'POST', signal: run.signal });
+        response = await fetch(`/v1/library/songs/${encodeURIComponent(coverSongId)}/describe-style?quality=${describeQuality}`, { method: 'POST', signal: controller.signal });
       } else {
         const form = new FormData();
         form.append('audio', coverFile!, coverFile!.name);
         form.append('lyrics', lyrics);
-        response = await fetch(`/v1/describe-style?quality=${describeQuality}`, { method: 'POST', body: form, signal: run.signal });
+        response = await fetch(`/v1/describe-style?quality=${describeQuality}`, { method: 'POST', body: form, signal: controller.signal });
       }
+      if (controller.signal.aborted) return;
       const body = await response.json().catch(() => null);
-      if (run.signal.aborted) return;
-      if (!response.ok || typeof body?.style !== 'string') throw new Error(body?.error || `HTTP ${response.status}`);
+      if (controller.signal.aborted) return;
+      if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`);
+      if (typeof body?.style !== 'string' || !body.style.trim()) {
+        setError(failText.describeEmpty, body?.error);
+        return;
+      }
       setStyle(body.style);
     } catch (reason) {
-      if (!run.signal.aborted) setError(failText.describeByEar, reason);
+      if (!controller.signal.aborted) setError(failText.describeByEar, reason);
     } finally {
-      if (descriptionRun.current === run) {
+      if (descriptionRun.current?.controller === controller) {
+        window.clearTimeout(deadline);
         descriptionRun.current = null;
         setDescribing(false);
       }
@@ -3062,7 +3317,13 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       foreverRequest.current = { ...snapshot };
       setForeverStarted(true);
     }
-    onGenerate(snapshot);
+    const source = snapshot.music_source?.kind;
+    if (onGenerateFlashStream && recipe?.family === 'ace_music' && !offlineAdapter
+      && snapshot.parameters?.stream === true && (source === 'native' || source === 'audio_cpp')) {
+      onGenerateFlashStream(snapshot);
+    } else {
+      onGenerate(snapshot);
+    }
     if (nameFilled) { setName(''); setNameFilled(false); }
   };
   const repeat = useEffectEvent((snapshot: YueRequest) => {
@@ -3176,8 +3437,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     if (yue && generationPaused) return { kind: 'wait', text: t('generationPaused') };
     if (seedProblem) return { kind: 'system', text: seedProblem };
     if (yue && artistReference) {
-      if (artistLibrary.data && !artistLibrary.data.some(song => song.id === artistReference.song_id && song.nativeReplayAvailable && song.ditModel === 'yue2-cpp'))
-        return { kind: 'system', text: formCardStrings[language].missingSong, action: { label: t('remove'), run: () => setArtistReference(null) } };
+      const problem = referenceProblem();
+      if (problem) return { kind: 'system', ...problem };
       if (mode === 'cover' || abc.trim() || semanticTokens.trim() || backingSongId || instrumental || vocalsOnly || rvcAfter || forever)
         return { kind: 'system', text: extra.artistPrompt };
       if (generationCount(lmBatch, maxBatch) !== 1 || generationCount(synthBatch, 9) !== 1)
@@ -3216,6 +3477,17 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
         if (!style.trim()) field.push({ kind: 'field', text: recipeText[language].prompt, field: 'style' });
         const invalid = [...invalidControls.map(key => key === 'seed' ? nativeStrings.seed : nativeStrings.duration),
           ...invalidRecipeFields.map(item => fieldLabel(item, language))];
+        if (hoppou?.issue) field.push({ kind: 'field', text: flashExtras[language][hoppou.issue], field: 'hoppou-strength' });
+        if (continuation?.issue) field.push({ kind: 'field', text: flashExtras[language][continuation.issue], field: continuation.field });
+        if (invalid.length) field.push({ kind: 'field', text: createText.checkFields(invalid.join(', ')),
+          field: flashDuration && invalidControls.includes('duration_seconds') ? 'flash-duration' : 'parameters' });
+      } else if (packedYue) {
+        const invalid = [
+          ...invalidControls.map(key => key === 'duration_seconds' ? nativeStrings.duration : `CFG · ${t('lyrics')}`),
+          ...(codesError ? [tt('semanticTokens')] : []),
+          ...invalidPlan.map(key => `${yueSamplingStrings[language].plan}: ${key}`),
+          ...invalidPerformance.map(key => `${yueSamplingStrings[language].reading}: ${key}`),
+        ];
         if (invalid.length) field.push({ kind: 'field', text: createText.checkFields(invalid.join(', ')), field: 'parameters' });
       } else if (invalidControls.length) field.push({ kind: 'field', text: createText.checkFields(invalidControls.join(', ')), field: 'ace' });
       if (aceBaseTask && !effectiveAceDit?.includes('-base-')) {
@@ -3226,6 +3498,15 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
       if (magenta && !magentaReady) field.push({ kind: 'field', text: createText.magentaNeeds, field: 'magenta' });
       if ((mulaCover || hotstep) && !mulaCoverDraft.original) field.push({ kind: 'field', text: createText.pickCoverSong, field: 'cover' });
       if (hotstep && !mulaCoverDraft.abc.trim()) field.push({ kind: 'field', text: createText.addCoverScore, field: 'cover' });
+      if (hotstep) {
+        const encoder = new TextEncoder();
+        const styleBytes = encoder.encode(finishedStyle(style)).byteLength;
+        if (!styleBytes) field.push({ kind: 'field', text: createText.addCoverStyle, field: 'style' });
+        else if (styleBytes > 4096) field.push({ kind: 'field', text: createText.coverStyleTooLong, field: 'style' });
+        if (encoder.encode(lyrics.replace(/\r\n?/g, '\n').trim()).byteLength > 32768) {
+          field.push({ kind: 'field', text: createText.coverLyricsTooLong, field: 'lyrics' });
+        }
+      }
       if (soulx && (!soulxInputs.reference_song_id || (soulxConversion
         ? !soulxInputs.source_song_id : !soulxInputs.reference_metadata || !soulxInputs.target_metadata))) {
         field.push({ kind: 'field', text: soulxRequired(language), field: 'voice' });
@@ -3272,6 +3553,17 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
   const [fieldIssue, setFieldIssue] = useState<string | null>(null);
   const openIssue = fieldIssue !== null && block?.kind === 'field' && block.field === fieldIssue ? fieldIssue : null;
   const issueAt = (field: string) => (openIssue === field && block ? <FieldError>{block.text}</FieldError> : null);
+  const durationControl = recipe && flashDuration && parameters && (
+    <div className="col-span-2 min-w-0 space-y-1 text-xs">
+      <span className="block">{durationLabels[language].title}</span>
+      <FlashDuration recipe={recipe}
+        mode={recipeAutoDuration ? 'auto' : parameters.duration_mode}
+        seconds={native.settings.duration_seconds ?? ''} invalid={invalidControls.includes('duration_seconds')}
+        control={CONTROL} onChange={native.setParameters}
+        onSeconds={value => native.set('duration_seconds', value)} />
+      {issueAt('flash-duration')}
+    </div>
+  );
   useEffect(() => {
     if (!openIssue) return;
     const box = document.querySelector<HTMLElement>(`[data-create-field="${openIssue}"]`);
@@ -3279,6 +3571,95 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     fields.forEach(element => element.setAttribute('aria-invalid', 'true'));
     return () => fields.forEach(element => element.removeAttribute('aria-invalid'));
   }, [openIssue]);
+  const buildNativeRequest = (requestParameters = parameters): YueRequest | null => {
+    if (!nativeEngine || !native.profile) return null;
+    const aceAdapterOptions = aceEngine
+      ? enabledNativeAdapters.map(adapter => ({ name: adapter.id, scale: adapter.scales.dit ?? 1 }))
+      : [];
+    const miniMaxAdapterOptions = miniMaxEngine
+      ? enabledNativeAdapters.map(adapter => ({ name: adapter.id, lm_scale: adapter.scales.lm ?? 0, dit_scale: adapter.scales.dit ?? 0 }))
+      : [];
+    const caption = finishedStyle(style);
+    const aceTriggers = aceAdapterOptions.flatMap(adapter => {
+      const trigger = installedNativeAdapters.find(installed => installed.id === adapter.name)?.trigger?.trim();
+      return trigger && !caption.toLowerCase().includes(trigger.toLowerCase()) ? [trigger] : [];
+    });
+    const plan = audioPlanning ? samplingFrom(audioAbcSampling) : undefined;
+    const performance = audioPerformance ? samplingFrom(audioSemanticSampling) : undefined;
+    const settings = nativeGenerationSettings(nativeEngine, recipe ? {
+      duration_seconds: recipeAutoDuration ? undefined : native.settings.duration_seconds,
+      seed: native.settings.seed, output_format: native.settings.output_format,
+      } : (vevo2 || soulx) ? { seed: native.settings.seed, output_format: native.settings.output_format } : miDasheng || magenta ? { ...native.settings, steps: undefined } : native.settings, dualGuidance);
+    return {
+      music_source: nativeEngine === 'audio.cpp'
+        ? { kind: 'audio_cpp', model: native.profile.id }
+        : { kind: 'native', engine: nativeEngine, model: native.profile.id },
+      style: miDasheng ? scene.caption || scene.music : (vevo2 || soulx) ? '' : [...new Set(aceTriggers), caption].filter(Boolean).join(', ')
+        + (aceEngine && aceGenderLine(aceStudio) && !caption.includes(aceGenderLine(aceStudio)) ? `${caption ? '\n' : ''}${aceGenderLine(aceStudio)}` : ''),
+      lyrics: miDasheng ? scene.speech_text.trim() : (recipe && (!recipe.lyrics || skipRecipeVocals)) || miniMaxH3 || stableAudio || hotstepSa3 || magenta || soulx ? '' : lyrics.replace(/\r\n?/g, '\n').trim(),
+      ...(recipe?.lyrics && skipRecipeVocals ? { instrumental_only: true } : {}),
+      ...(name.trim() ? { title: name.trim() } : {}),
+      ...(chosenPlaylist ? { playlist_id: chosenPlaylist } : {}),
+      ...(miDasheng ? { midasheng: scene } : {}),
+      ...(magenta ? { magenta: magentaOptions } : {}),
+      ...(recipe ? { parameters: hoppou?.ready && !hoppou.issue && hoppou.scale > 0
+        ? { ...requestParameters, hoppou_v3_scale: hoppou.scale }
+        : continuation?.patch ? { ...requestParameters, ...continuation.patch } : requestParameters,
+        ...(recipe.abc && abc.trim() && abc !== inactiveScore ? {
+        abc: abc.trim(), ...(scoreCover && 'songId' in scoreCover ? { cover_of: scoreCover.songId } : {}),
+      } : {}) } : {}),
+      ...(heartMuLa ? { heartmula: heartMuLaOptions(heartSettings) } : {}),
+      ...((hotstep || mulaCover) ? { cover_of: mulaCoverDraft.original } : {}),
+      ...(hotstep ? { abc: mulaCoverDraft.abc } : {}),
+      ...(packedYue ? {
+        ...(abc.trim() && effectiveCot !== 'off' ? { abc: abc.trim() } : {}),
+        cot: effectiveCot,
+        ...(packedTokens ? { semantic_tokens: packedTokens } : {}),
+        ...(plan ? { abc_sampling: plan } : {}),
+        ...(performance ? { semantic_sampling: performance } : {}),
+        ...(hotstepYue ? { semantic_sampling: samplingFrom(semanticSampling) } : {}),
+      } : {}),
+      ...(stableAudio ? { stable_audio: stableAudioOptions(stableSettings) } : {}),
+      ...(hotstepSa3 ? { hotstep_sa3: hotstepSa3Draft } : {}),
+      ...(hotstepHeart ? { hotstep_heartmula: hotstepHeartDraft } : {}),
+      ...(vevo2 ? { vevo2: vevoReferences } : {}),
+      ...(soulx ? { soulx: soulxConversion ? { reference_song_id: soulxInputs.reference_song_id, source_song_id: soulxInputs.source_song_id } : { reference_song_id: soulxInputs.reference_song_id, reference_metadata: soulxInputs.reference_metadata, target_metadata: soulxInputs.target_metadata, control: soulxInputs.control } } : {}),
+      ...settings,
+      ...(audioComplete ? {
+        duration_seconds: packedTokens.split(',').length / SEMANTIC_CODES_PER_SECOND,
+        parameters: { ...settings.parameters, semantic_mode: 'complete' },
+      } : {}),
+      ...(hotstepYue && planFollowTags && !tagBlock ? {
+        parameters: { ...settings.parameters, plan_follow_tags: true },
+      } : {}),
+      ...(miniMaxAdapterOptions.length || mmChosenComponents ? { minimax: { ...settings.minimax, ...(miniMaxAdapterOptions.length ? { adapters: miniMaxAdapterOptions } : {}), ...(mmChosenComponents ? { components: mmChosenComponents } : {}) } } : {}),
+      ...(aceEngine && aceOptions ? {
+        ace: { ...aceStudioFields(aceStudio, ditKind(effectiveAceDit), aceTask.task),
+          ...(aceBaseTask ? { synth_model: effectiveAceDit } : {}),
+          ...(!aceStudio.vocal_language && scriptLanguage(lyrics) ? { vocal_language: scriptLanguage(lyrics) } : {}), ...settings.ace, ...aceOptions, ...(aceAdapterOptions.length ? { adapters: aceAdapterOptions } : {}) },
+      } : {}),
+    };
+  };
+  const composeEngine = recipe?.family === 'ace_music' && recipe.adapter_runtime !== 'flash-corpus'
+    && recipe.fields.some(field => field.key === 'stream' && field.type === 'boolean')
+    && ((nativeEngine === 'hotstep' && recipe.adapter_runtime === 'flash-server'
+      && recipe.fields.some(field => field.group === 'flash_plugins'))
+      || (nativeEngine === 'audio.cpp' && recipe.abc
+        && recipe.fields.some(field => field.key === 'generate_score' && field.type === 'boolean')))
+    ? nativeEngine : undefined;
+  let composeRequest: YueRequest | null = null;
+  if (composeEngine && recipe && !block && !queueBusy && !generationPaused && !enginePaused
+    && modelState === 'ready' && !scoreBusy) {
+    const offline = recipeParameters(recipe, { ...recipeDraft, stream: false });
+    if (!invalidFields(recipe, offline, recipeAdapters).length) {
+      const request = buildNativeRequest(offline);
+      const encoder = new TextEncoder();
+      if (request?.style && encoder.encode(request.style).byteLength <= 4096
+        && encoder.encode(request.lyrics).byteLength <= 16384
+        && (!request.abc || validFlashScore(request.abc, encoder))) composeRequest = request;
+    }
+  }
+
   const submit = () => {
     const reason = createBlock();
     if (reason?.kind === 'field') {
@@ -3293,58 +3674,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     setFieldIssue(null);
     setError(null);
     if (nativeEngine) {
-      if (!native.profile) return;
-      const aceAdapterOptions = aceEngine
-        ? enabledNativeAdapters.map(adapter => ({ name: adapter.id, scale: adapter.scales.dit ?? 1 }))
-        : [];
-      const miniMaxAdapterOptions = miniMaxEngine
-        ? enabledNativeAdapters.map(adapter => ({ name: adapter.id, lm_scale: adapter.scales.lm ?? 0, dit_scale: adapter.scales.dit ?? 0 }))
-        : [];
-      const caption = finishedStyle(style);
-      const aceTriggers = aceAdapterOptions.flatMap(adapter => {
-        const trigger = installedNativeAdapters.find(installed => installed.id === adapter.name)?.trigger?.trim();
-        return trigger && !caption.toLowerCase().includes(trigger.toLowerCase()) ? [trigger] : [];
-      });
-      const settings = nativeGenerationSettings(nativeEngine, recipe ? {
-        duration_seconds: native.settings.duration_seconds, seed: native.settings.seed, output_format: native.settings.output_format,
-        } : (vevo2 || soulx) ? { seed: native.settings.seed, output_format: native.settings.output_format } : miDasheng || magenta ? { ...native.settings, steps: undefined } : native.settings, dualGuidance);
-      generate({
-        music_source: nativeEngine === 'audio.cpp'
-          ? { kind: 'audio_cpp', model: native.profile.id }
-          : { kind: 'native', engine: nativeEngine, model: native.profile.id },
-        style: miDasheng ? scene.caption || scene.music : (vevo2 || soulx) ? '' : [...new Set(aceTriggers), caption].filter(Boolean).join(', ')
-          + (aceEngine && aceGenderLine(aceStudio) && !caption.includes(aceGenderLine(aceStudio)) ? `${caption ? '\n' : ''}${aceGenderLine(aceStudio)}` : ''),
-        lyrics: miDasheng ? scene.speech_text.trim() : (recipe && (!recipe.lyrics || skipRecipeVocals)) || miniMaxH3 || stableAudio || hotstepSa3 || magenta || soulx ? '' : lyrics.replace(/\r\n?/g, '\n').trim(),
-        ...(recipe?.lyrics && skipRecipeVocals ? { instrumental_only: true } : {}),
-        ...(name.trim() ? { title: name.trim() } : {}),
-        ...(chosenPlaylist ? { playlist_id: chosenPlaylist } : {}),
-        ...(miDasheng ? { midasheng: scene } : {}),
-        ...(magenta ? { magenta: magentaOptions } : {}),
-        ...(recipe ? { parameters, ...(recipe.abc && abc.trim() && abc !== inactiveScore ? {
-          abc: abc.trim(), ...(scoreCover && 'songId' in scoreCover ? { cover_of: scoreCover.songId } : {}),
-        } : {}) } : {}),
-        ...(heartMuLa ? { heartmula: heartMuLaOptions(heartSettings) } : {}),
-        ...((hotstep || mulaCover) ? { cover_of: mulaCoverDraft.original } : {}),
-        ...(hotstep ? { abc: mulaCoverDraft.abc } : {}),
-        ...(packedYue ? {
-          ...(abc.trim() && effectiveCot !== 'off' ? { abc: abc.trim() } : {}),
-          cot: effectiveCot,
-          ...(semanticTokens.trim() ? { semantic_tokens: semanticTokens.trim() } : {}),
-          semantic_sampling: samplingFrom(semanticSampling),
-        } : {}),
-        ...(stableAudio ? { stable_audio: stableAudioOptions(stableSettings) } : {}),
-        ...(hotstepSa3 ? { hotstep_sa3: hotstepSa3Draft } : {}),
-        ...(hotstepHeart ? { hotstep_heartmula: hotstepHeartDraft } : {}),
-        ...(vevo2 ? { vevo2: vevoReferences } : {}),
-        ...(soulx ? { soulx: soulxConversion ? { reference_song_id: soulxInputs.reference_song_id, source_song_id: soulxInputs.source_song_id } : { reference_song_id: soulxInputs.reference_song_id, reference_metadata: soulxInputs.reference_metadata, target_metadata: soulxInputs.target_metadata, control: soulxInputs.control } } : {}),
-        ...settings,
-        ...(miniMaxAdapterOptions.length || mmChosenComponents ? { minimax: { ...settings.minimax, ...(miniMaxAdapterOptions.length ? { adapters: miniMaxAdapterOptions } : {}), ...(mmChosenComponents ? { components: mmChosenComponents } : {}) } } : {}),
-        ...(aceEngine && aceOptions ? {
-          ace: { ...aceStudioFields(aceStudio, ditKind(effectiveAceDit), aceTask.task),
-            ...(aceBaseTask ? { synth_model: effectiveAceDit } : {}),
-            ...(!aceStudio.vocal_language && scriptLanguage(lyrics) ? { vocal_language: scriptLanguage(lyrics) } : {}), ...settings.ace, ...aceOptions, ...(aceAdapterOptions.length ? { adapters: aceAdapterOptions } : {}) },
-        } : {}),
-      });
+      const request = buildNativeRequest();
+      if (request) generate(request);
       return;
     }
     if (cloud) {
@@ -3385,6 +3716,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
 
   // An agent connected over MCP reads and fills this form as the user sees it
   const formFields: Record<string, [unknown, (value: string) => void]> = {
+    playlist_id: [chosenPlaylist, choosePlaylist],
     title: [name, typeName],
     style: [style, setStyle],
     lyrics: [lyrics, setLyrics],
@@ -3434,7 +3766,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     request: seedProblem ? null : buildRequest(),
     ready: !seedProblem && !pair.blocked && (cloud ? Boolean(selectedMusicModel) : nativeEngine ? native.ready : ready),
     error: seedProblem ?? (error ? [error.title, error.detail].filter(Boolean).join(': ') : null) ?? pair.error ?? pair.status?.error,
-    file_problem: fileProblem?.text ?? null,
+    file_problem: fileProblem?.text ?? (yue && styleFileInvalid ? t('promptFileInvalid') : null),
     music_pair: pair.status,
     variations: { ready: canVary, presets: variationChoices.map(([name]) => name) },
     style_hints: styleHints,
@@ -3493,10 +3825,16 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     const fields = (args.fields && typeof args.fields === 'object' ? args.fields : args) as Record<string, unknown>;
     // every field is checked before any changes, so a refused call leaves the form as it was
     const choices: Record<string, string[]> = { mode: ['studio', 'simple', 'cover'], cot: ['full', 'melody', 'off', ''], output_format: ['flac', 'mp3', 'wav32'] };
-    const unknown = Object.keys(fields).filter(key => !formFields[key] && !['mode', 'randomize_seed', 'adapters'].includes(key));
+    const unknown = Object.keys(fields).filter(key => !Object.prototype.hasOwnProperty.call(formFields, key) && !['mode', 'randomize_seed', 'adapters'].includes(key));
     choices.plan_variety = ['', ...Object.keys(samplingPresets.abc_sampling)];
     choices.performance = ['', ...Object.keys(samplingPresets.semantic_sampling)];
     if (unknown.length) throw new Error(`Unknown fields: ${unknown.join(', ')}. The form has: ${[...Object.keys(formFields), 'mode', 'randomize_seed', 'adapters'].join(', ')}.`);
+    if (Object.prototype.hasOwnProperty.call(fields, 'playlist_id')) {
+      const id = fields.playlist_id;
+      if (typeof id !== 'string' || (id !== '' && !playlists.some(entry => entry.id === id))) {
+        throw new Error('playlist_id must be an exact playlist or album id from playlist_list. Set playlist_id to "" to clear the selection.');
+      }
+    }
     for (const [key, allowed] of Object.entries(choices)) {
       if (key in fields && !allowed.includes(String(fields[key] ?? ''))) throw new Error(`${key} is one of: ${allowed.filter(Boolean).join(', ')}.`);
     }
@@ -3582,6 +3920,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     text={modelCatalogueProblem.kind === 'invalid' ? createLocale.createModelCatalogueInvalid : failureStrings[language].modelList}
     detail={modelCatalogueProblem.kind === 'request' ? modelCatalogueProblem.detail : undefined}
     action={{ label: createText.retry, run: retryModelCatalogue }} />;
+  const tagBlock = scoreDisabled ? 'off' : hasScore ? 'abc' : packedTokens ? 'tokens'
+    : scoreEditsDisabled ? 'locked' : null;
   const scoreCard = (
     <Card
       title={tt('scoreCardTitle')}
@@ -3601,9 +3941,13 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
     >
       <div className="@container">
         {recipe?.abc ? <>
-          {hasScore && <Switch checked={abc !== inactiveScore} onChange={enabled => setInactiveScore(enabled ? null : abc)}
-            label={useSavedScore[language]} disabled={scoreEditsDisabled} />}
-          <p className="text-xs text-zinc-600 dark:text-zinc-300">{recipeText[language].score}</p>
+          {hasScore ? <>
+            <Switch checked={abc !== inactiveScore} onChange={enabled => setInactiveScore(enabled ? null : abc)}
+              label={useSavedScore[language]} disabled={scoreEditsDisabled} />
+            <p role="status" className="mt-1 whitespace-normal break-words text-xs text-zinc-600 dark:text-zinc-300">
+              {savedScoreStatus[language][abc !== inactiveScore ? 'on' : 'off']}
+            </p>
+          </> : <p className="text-xs text-zinc-600 dark:text-zinc-300">{recipeText[language].score}</p>}
           <RecipeScorePicker control={CONTROL} disabled={scoreEditsDisabled} onPick={(score, song) => {
             setInactiveScore(null);
             cancelCoverRead();
@@ -3620,9 +3964,33 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
         <p className="mt-2 text-[11px] leading-4 text-zinc-500">
           {tt(effectiveCot === 'full' ? 'cotFullHint' : effectiveCot === 'melody' ? 'cotMelodyHint' : 'cotOffHint')}
         </p>
+        {hotstepYue && <div className="mt-2">
+          <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-200">
+            <input type="checkbox" name="plan_follow_tags" checked={planFollowTags} disabled={!!tagBlock}
+              aria-describedby="yue-tag-hint" onChange={event => setPlanFollowTags(event.target.checked)} />
+            {tagChoice.label}
+          </label>
+          <p id="yue-tag-hint" className="mt-1 text-[11px] leading-4 text-zinc-600 dark:text-zinc-300">
+            {tagChoice[tagBlock || 'hint']}
+          </p>
+        </div>}
         </>}
         {scoreDisabled ? hasScore && <p className="mt-2 text-xs text-zinc-600 dark:text-zinc-300">{tt('scoreSavedOff')}</p> : (
           <>
+            {!recipe && <div className="mt-3 flex flex-col gap-2 @[480px]:flex-row @[480px]:flex-wrap @[480px]:items-center">
+              <PrimaryButton
+                onClick={() => void runComposition()}
+                disabled={scoreEditsDisabled || !ready}
+                className="w-full whitespace-normal max-md:min-h-11 @[480px]:w-auto"
+              >
+                <FileMusic size={13} aria-hidden />
+                {hasScore ? tt('composeScoreAgain') : tt('composeScore')}
+              </PrimaryButton>
+              <div inert={scoreEditsDisabled} className="flex [&>div]:w-full [&_[role=spinbutton]]:flex-1 @[480px]:[&>div]:w-auto">
+                <Stepper value={variantCount} min={1} max={variantLimit} onChange={setPlanCount} label={tt('scoreVariantCountLabel')}
+                  format={count => tt('scoreVariantCount').replace('{count}', String(count))} />
+              </div>
+            </div>}
             {fileProblem?.field === 'score' && <div className="mt-2">
               <ErrorNote compact text={fileProblem.text} action={{ label: tt('scoreChooseAnother'), run: () => openMelodySource('abc'), disabled: scoreEditsDisabled }} />
             </div>}
@@ -3763,23 +4131,9 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
             </label>}
             {!recipe && !hasScore && !editingEmptyAbc && <p className="mt-3 text-xs text-zinc-600 dark:text-zinc-300">{tt('scoreEmptyTitle')}</p>}
             <div className="mt-3 flex flex-col gap-2 @[480px]:flex-row @[480px]:flex-wrap @[480px]:items-center">
-              {!recipe && <>
-              <SecondaryButton
-                onClick={() => void runComposition()}
-                disabled={scoreEditsDisabled || !ready}
-                className="max-md:min-h-11"
-              >
-                <FileMusic size={13} aria-hidden />
-                {hasScore ? tt('composeScoreAgain') : tt('composeScore')}
-              </SecondaryButton>
-              <div inert={scoreEditsDisabled} className="flex [&>div]:w-full [&_[role=spinbutton]]:flex-1 @[480px]:[&>div]:w-auto">
-                <Stepper value={variantCount} min={1} max={variantLimit} onChange={setPlanCount} label={tt('scoreVariantCountLabel')}
-                  format={count => tt('scoreVariantCount').replace('{count}', String(count))} />
-              </div>
-              {hasScore && <SecondaryButton onClick={scoreContinueAction.run} disabled={scoreContinueAction.disabled} title={tt('continueScoreHint')}>
+              {!recipe && hasScore && <SecondaryButton onClick={scoreContinueAction.run} disabled={scoreContinueAction.disabled} title={tt('continueScoreHint')}>
                 {scoreContinueAction.label}
               </SecondaryButton>}
-              </>}
               {scoreEditsDisabled
                 ? <SecondaryButton disabled aria-label={hasScore ? tt('scoreMore') : undefined}>
                   {hasScore ? <Ellipsis size={16} aria-hidden /> : tt('scoreOwnMelodyMenu')}
@@ -4083,7 +4437,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                     {native.profile?.status === 'experimental' && <p className="text-xs">{nativeStrings.experimental}</p>}
                     {native.profile && !native.ready && !nativeSets && !native.profile.installable &&
                       <p role="status" className="text-xs">{nativeStrings.unavailable}</p>}
-                    {recipeInstall && native.profile?.installable && !native.ready &&
+                    {recipeInstall && native.profile?.installable && !native.ready && !filterInstalling && !extraInstalling &&
                       <AudioCppModelInstall key={native.profile.id} model={native.profile.id} bytes={native.profile.missing_bytes ?? native.profile.total_bytes}
                         target={{ catalogue: managedRecipe(nativeEngine) ? recipeCatalogue(nativeEngine) : '/v1/music/native/hotstep/profiles', installPath: recipeInstall, label: `${recipe.title} · ${recipe.variant}` }}
                         language={language} onInstalled={refreshNativeChoice} />}
@@ -4102,7 +4456,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                     {hotstepYue && native.profile?.installable && !native.ready &&
                       <AudioCppModelInstall key={hotStepYueProfile} model={hotStepYueProfile} bytes={native.profile.missing_bytes ?? 0}
                         licenseUrl={native.profile.license_url} language={language} onInstalled={refreshNativeChoice} />}
-                    {audioFamily && native.profile?.installable && !native.ready &&
+                    {audioFamily && native.profile?.installable && !native.ready && !extraInstalling &&
                       <AudioCppModelInstall key={audioFamily} model={audioFamily} bytes={native.profile.missing_bytes ?? native.profile.total_bytes}
                         target={{ catalogue: '/v1/music/audio-cpp/models', installPath: '/v1/music/audio-cpp/models/install', label: native.profile.label.split(' · ')[0] }}
                         licenseUrl={mulaCover || recipe ? undefined : native.profile.license_url} language={language} onInstalled={refreshNativeChoice} />}
@@ -4212,6 +4566,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                   label={tt('instrumentalOnly')} hint={recipeText[language].instrumental} />}
                 <AutoTextarea className={CONTROL} value={lyrics} disabled={Boolean(recipe && skipRecipeVocals)} onChange={event => setLyrics(event.target.value)} {...lyricsAltCodeHandlers}
                   aria-label={t('lyrics')} data-create-field="lyrics" />
+                {issueAt('lyrics')}
                 {overBudget && <FieldError>{mmText.promptTooLong}</FieldError>}
                 {promptCheck?.issues.filter(issue => issue.code !== 'prompt_too_long').map(issue => (
                   <div key={`${issue.code}-${issue.line ?? 0}`} className="mt-1.5"><Notice variant="plain" text={issue.code === 'words_on_tag_line'
@@ -4245,19 +4600,43 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
               {hotstepSa3 && <HotStepSa3Controls value={hotstepSa3Draft} onChange={setHotstepSa3Draft}
                 adapters={native.profile?.adapters ?? []} control={CONTROL} language={language} />}
               {(nativeEngine && native.profile && !packedYue && !recipe?.abc && abc.trim() || mulaCover && mulaCoverDraft.abc.trim()) && <p role="status" className="text-xs text-zinc-500 dark:text-zinc-400">{nativeStrings.scoreKept}</p>}
-              {nativeEngine && (native.profile || native.originalModels) && (
-                <Card title={nativeStrings.settings} fold="native-settings" foldedByDefault={!recipe && !mulaCover}>
-                  <div data-create-field="parameters">
-                  {recipe && <MusicRecipeControls recipe={recipe} draft={native.settings.parameters ?? {}} adapters={native.profile?.adapters ?? []}
+              {nativeEngine && (native.profile || native.originalModels || flash) && (
+                <Card title={nativeStrings.settings} fold="native-settings" foldedByDefault={!recipe && !mulaCover && !flash}
+                  foldedContent={continuation?.issue ? <>
+                    {durationControl}
+                    <p role="alert" className="text-xs text-red-600 dark:text-red-400">{flashExtras[language][continuation.issue]}</p>
+                  </> : durationControl}
+                  keepMounted={flash ?
+                    <FlashExtras key={`${flash.extra.id}:${flash.model}`} {...flash} refreshing={native.loading}
+                      continuation={continuation}
+                      style={style} lyrics={lyrics} instrumental={!flash.recipe.lyrics || skipRecipeVocals}
+                      control={CONTROL} onChange={native.setParameters} onInstalled={native.refresh} />
+                    : continuation ? <ContinuationExit issue={continuation.issue} onChange={native.setParameters} />
+                    : recipeInstall && native.profile && filterMissing && (filterInstalling || native.ready) &&
+                    <AudioCppModelInstall key={`hissyfilter:${native.profile.id}`} secondary model={native.profile.id}
+                      canInstall={!offlineAdapter} installDisabled={filterInstalling}
+                      bytes={filter.missing_bytes} language={language} onInstalled={native.refresh}
+                      target={{ catalogue: hotstepCatalogue, installPath: recipeInstall, label: hissReduction[language], hissyfilter: true }} />}>
+                  {!(flash && !recipe) && <div data-create-field="parameters">
+                  {recipe && <MusicRecipeControls recipe={recipe} draft={recipeDraft} adapters={recipeAdapters}
+                    separateDuration={flashDuration}
                     adapterSlots={native.profile?.adapter_slots}
-                    invalid={invalidRecipeFields} onChange={native.setParameters} control={CONTROL}
+                    invalid={invalidRecipeFields} control={CONTROL}
+                    onChange={patch => native.setParameters(flashDuration ? { auto_duration: recipeAutoDuration, ...patch } : patch)}
                     directory={native.profile?.model_directory} onRefresh={native.refresh} />}
+                  {composeEngine && native.ready && native.profile && <FlashCompose
+                    engine={composeEngine} model={native.profile.id} language={language} request={composeRequest}
+                    canScore={composeEngine === 'audio.cpp' && parameters?.generate_score === true
+                      && (!abc.trim() || abc === inactiveScore)} />}
                   {(heartMuLa || stableAudio) && <div className="mb-3">
                     {heartMuLa && <HeartMuLaControls values={heartSettings} onChange={setHeartSettings} language={language} />}
                     {stableAudio && <StableAudioControls value={stableSettings} onChange={setStableSettings} language={language} />}
                   </div>}
                   <div className="grid grid-cols-2 gap-2">
-                    {nativeControls.filter(([key]) => recipe ? key === 'duration_seconds' || key === 'seed' : (vevo2 || soulx) ? key === 'seed' : !(miDasheng || magenta) || key !== 'steps').map(([key, label]) => (
+                    {durationControl}
+                    {nativeControls.filter(([key]) => recipe
+                      ? Object.hasOwn(controlRanges, key) && !(flashDuration && key === 'duration_seconds')
+                      : (vevo2 || soulx) ? key === 'seed' : !(miDasheng || magenta) || key !== 'steps').map(([key, label]) => (
                       <label key={key} className="space-y-1 text-xs">
                         <span className="flex items-center gap-1">{label}{generationHint(key, language) && <Hint text={generationHint(key, language)!} />}</span>
                         <input type="number" step={key === 'steps' || key === 'seed' || key === 'lm_seed' || key === 'lm_top_k' ? 1 : 'any'}
@@ -4288,8 +4667,31 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                       </label>
                     )}
                   </div>
+                  {audioPlanning && <fieldset className="mt-3 space-y-2" aria-label={yueSamplingStrings[language].plan}>
+                    <SamplingSelector stage="abc_sampling" value={audioAbcSampling} onChange={setAudioAbcSampling} strings={yueSamplingStrings[language]} />
+                    <SamplingGrid value={audioAbcSampling} onChange={setAudioAbcSampling} t={t as never} language={language} invalid={invalidPlan} />
+                  </fieldset>}
+                  {hotstepYue && <div className="mt-3">
+                    <Field label={tt('semanticTokens')} hint={tt('semanticTokensHint')}>
+                      <AutoTextarea aria-label={tt('semanticTokens')} aria-invalid={!!codesError}
+                        value={semanticTokens} minRows={2} spellCheck={false} placeholder="0, 123, 32767"
+                        onChange={event => setSemanticTokens(event.target.value)}
+                        className={`${CONTROL} resize-none font-mono text-[11px] aria-invalid:border-red-500`} />
+                    </Field>
+                    {codesError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{codesError}</p>}
+                  </div>}
+                  {audioCppYue && <div className="mt-3">
+                    <AudioYueCodes language={language} label={tt('semanticTokens')} value={semanticTokens}
+                      mode={audioMode} frameLimit={audioFrameLimit} onChange={setSemanticTokens}
+                      onMode={mode => setCodes({ engine: musicEngine, value: semanticTokens, mode })} />
+                  </div>}
+                  {audioPerformance && <fieldset className="mt-3 space-y-2" aria-label={yueSamplingStrings[language].reading}>
+                    <SamplingSelector stage="semantic_sampling" value={audioSemanticSampling} onChange={setAudioSemanticSampling} strings={yueSamplingStrings[language]} />
+                    <SamplingGrid value={audioSemanticSampling} onChange={setAudioSemanticSampling} t={t as never} language={language}
+                      maxTokensCap={audioFrameLimit} invalid={invalidPerformance} />
+                  </fieldset>}
                   {issueAt('parameters')}
-                  </div>
+                  </div>}
                 </Card>
               )}
             </>
@@ -4601,16 +5003,37 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                   className="hidden"
                   onChange={event => { const file = event.target.files?.[0]; if (file) void openPrompt(file); event.target.value = ''; }}
                 />
+                {yue && <input
+                  ref={styleFile}
+                  type="file"
+                  accept={REQUEST_FILE_ACCEPT}
+                  aria-label={createLocale.styleFromFile}
+                  className="hidden"
+                  onChange={event => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    if (file) void openStyle(file);
+                  }}
+                />}
               </>
             }
           >
-            {fileProblem?.field === 'prompt' && <FieldError>{fileProblem.text}</FieldError>}
+            {(fileProblem?.field === 'prompt' || (yue && styleFileInvalid)) && <FieldError>{t('promptFileInvalid')}</FieldError>}
             {examplesOpen && (
               <div className="mb-3 rounded-lg border border-zinc-200 bg-zinc-50 p-2 dark:border-white/10 dark:bg-black/25">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500">{tt('officialExamples')} · {EXAMPLES.length}</span>
                   <button type="button" onClick={() => loadExample()} className="inline-flex items-center gap-1 text-[11px] font-semibold text-pink-600 hover:text-pink-500 dark:text-pink-300"><Dices size={12} />{tt('randomExample')}</button>
                 </div>
+                {yue && (
+                  <div className="mb-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[11px]">
+                    <button type="button" onClick={() => styleFile.current?.click()}
+                      className="text-left font-semibold text-pink-600 hover:underline dark:text-pink-300">
+                      {createLocale.styleFromFile}
+                    </button>
+                    <span className="text-zinc-500 dark:text-zinc-400">{createLocale.styleFromFileHint}</span>
+                  </div>
+                )}
                 <div className="grid max-h-52 grid-cols-2 gap-1 overflow-y-auto custom-scrollbar">
                   {EXAMPLES.map(example => (
                     <button
@@ -4700,9 +5123,13 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                   </div>
                 )}
                 {describing && (
-                  <p role="status" className="text-[11px] text-zinc-500">
-                    {tt('describeByEarWorking').replace('{seconds}', String(describeElapsed))}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
+                    <span role="status">{tt('describeByEarWorking').replace('{seconds}', String(describeElapsed))}</span>
+                    <button type="button" onClick={stopWaiting}
+                      className="rounded border border-zinc-500/30 px-2 py-1 font-medium hover:text-pink-500">
+                      {failText.describeStopWaiting}
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -4892,7 +5319,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
                       disabled={!abc.trim() || effectiveCot === 'off' || Boolean(semanticTokens.trim())} onChange={setTranspose} />
                     <p className="mt-1 text-[11px] leading-4 text-zinc-500">{engineParityLabels[language].transposeHint}</p>
                   </div>
-                  <div className="mb-3"><Switch checked={lyricTiming} disabled={!abc.trim() || effectiveCot === 'off' || Boolean(semanticTokens.trim()) || Number(cfgScale.trim() || presetDefaults?.cfg_scale || 1) !== 1} onChange={setLyricTiming} label={engineParityLabels[language].lyricTiming} hint={engineParityLabels[language].lyricTimingHint} /></div>
+                  <div className="mb-3"><Switch checked={lyricTiming} disabled={effectiveCot === 'off' || Boolean(semanticTokens.trim()) || Number(cfgScale.trim() || presetDefaults?.cfg_scale || 1) !== 1} onChange={setLyricTiming} label={engineParityLabels[language].lyricTiming} hint={engineParityLabels[language].lyricTimingHint} /></div>
                   <SamplingGrid value={abcSampling} defaults={defaults.abc_sampling} onChange={setAbcSampling} t={t as never} language={language} />
                   <div className={`mt-4 space-y-3 border-t border-zinc-100 pt-3 dark:border-white/5 ${effectiveCot === 'off' ? 'opacity-50' : ''}`}>
                     <div>
@@ -5039,6 +5466,26 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
               </PickerPill>}
             </div>
           </Card>}
+          {yue && <ArtistReferencePanel setup={setupQuery.data} setupError={setupQuery.isError} setupUpdatedAt={setupQuery.dataUpdatedAt}
+            problem={referenceProblem()?.text} value={artistReference} onChange={setArtistReference} controlClassName={CONTROL} />}
+          {yue && <LineTakePanel setup={setupQuery.isError ? undefined : setupQuery.data} controlClassName={CONTROL}
+            form={{ lyrics, duration, artistReference }}
+            onPrepare={(words, reference, seconds) => {
+              setLyrics(words);
+              setArtistReference(reference);
+              setDuration(String(seconds));
+            }} />}
+          {yue && <div className="mb-2 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Switch checked={randomizeSeed} onChange={setRandomizeSeed} label={t('randomizeSeed')} />
+              <span className="text-xs tabular-nums text-zinc-500">{t('renderCountPrefix')} {totalTracks}</span>
+              {totalTracks > 1 && <SecondaryButton onClick={() => { setLmBatch(''); setSynthBatch(''); }}>{reuseSeedStrings[language].single}</SecondaryButton>}
+            </div>
+            {!randomizeSeed && <div className="grid grid-cols-2 gap-2">
+              <Field label={tt('lmSeedYue')}><input aria-label={tt('lmSeedYue')} value={lmSeed} onChange={event => setLmSeed(event.target.value)} placeholder="-1" inputMode="numeric" className={CONTROL} /></Field>
+              <Field label={tt('noiseSeed')}><input aria-label={tt('noiseSeed')} value={seed} onChange={event => setSeed(event.target.value)} placeholder="-1" inputMode="numeric" className={CONTROL} /></Field>
+            </div>}
+          </div>}
           {error && <div ref={errorBox}><ErrorNote text={error.title} detail={error.detail} onClose={() => setError(null)} /></div>}
         </div>
       </div>
@@ -5060,18 +5507,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
           onClose={() => setNewPlaylistOpen(false)}
           onCreate={(name, description) => void onCreatePlaylist(name, description).then(playlist => { if (playlist) choosePlaylist(playlist.id); })}
         />
-        {yue && <ArtistReferencePanel value={artistReference} onChange={setArtistReference} controlClassName={CONTROL} />}
-        {yue && <div className="mb-2 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <Switch checked={randomizeSeed} onChange={setRandomizeSeed} label={t('randomizeSeed')} />
-            <span className="text-xs tabular-nums text-zinc-500">{t('renderCountPrefix')} {totalTracks}</span>
-            {totalTracks > 1 && <SecondaryButton onClick={() => { setLmBatch(''); setSynthBatch(''); }}>{reuseSeedStrings[language].single}</SecondaryButton>}
-          </div>
-          {!randomizeSeed && <div className="grid grid-cols-2 gap-2">
-            <Field label={tt('lmSeedYue')}><input aria-label={tt('lmSeedYue')} value={lmSeed} onChange={event => setLmSeed(event.target.value)} placeholder="-1" inputMode="numeric" className={CONTROL} /></Field>
-            <Field label={tt('noiseSeed')}><input aria-label={tt('noiseSeed')} value={seed} onChange={event => setSeed(event.target.value)} placeholder="-1" inputMode="numeric" className={CONTROL} /></Field>
-          </div>}
-        </div>}
         {forever && <div role="status" className="mb-2 flex items-center gap-2 rounded-lg border border-pink-300/50 bg-pink-500/5 px-3 py-1.5 text-xs dark:border-pink-500/25">
           {queueBusy ? <Loader2 size={13} className="shrink-0 animate-spin text-pink-500" aria-hidden /> : <Repeat size={13} className="shrink-0 text-pink-500" aria-hidden />}
           <span className="min-w-0 flex-1 truncate font-medium">{foreverStarted ? pauseText.foreverShort : reuseSeedStrings[language].armed}{pauseSeconds !== null && !queueBusy
@@ -5140,7 +5575,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
         </p>}
         <span className="sr-only" aria-live="polite">{activeJobCount > 0 ? createText.inQueue(activeJobCount) : ''}</span>
       </footer>
-      {(yue || packedYue || recipe?.abc) && editorOpen && editorBase && !compositionLocked && (
+      {editorOpen && editorBase && (
         <MidiEditor
           source={{
             kind: 'score',
@@ -5160,7 +5595,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
               if (words !== null) setLyrics(current => (current.trim() ? current : words));
             },
           }}
-          onClose={() => setEditorOpen(false)}
+          onClose={() => setEditor(null)}
         />
       )}
       {yue && midiCover && (
@@ -5170,6 +5605,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, onCancelJo
           keepLyricsByDefault
           onCancel={() => setMidiCover(null)}
           onOpen={imported => {
+            resetStyleImport();
             setMidiCover(null);
             composeRun.current?.abort();
             setAbc(imported.abc.trimEnd());

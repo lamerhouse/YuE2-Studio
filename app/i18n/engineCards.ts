@@ -26,12 +26,41 @@ const en = {
     'minimaxmusic-cpp': 'Long tracks from a detailed description and lyrics.',
     'audio.cpp': 'One engine for many models; each model downloads on its own.',
     hotstep: 'MuLaCover covers, Stable Audio 3 Medium and HeartMuLa 3B, and LoRA training for them.',
-    rvc: 'Puts another voice on a finished song.',
+    rvc: 'Replaces vocals in a song. Installed separately from the voice trainer.',
   } as Record<string, string>,
 };
 
-export const engineCardText: Record<Language, typeof en> = {
+export const engineCardText: Record<Language | 'sl', typeof en> = {
   en,
+  sl: {
+    runtimeUpdateAvailable: 'Na voljo je posodobitev pogona',
+    ready: 'Pripravljeno',
+    noModel: 'Pogon nameščen, noben model ni prenesen',
+    notInstalled: 'Ni nameščeno',
+    inUse: 'V uporabi',
+    versionAndFiles: 'Različica in datoteke',
+    checkUpdates: 'Preveri posodobitve',
+    models: 'Modeli',
+    modelsHint: 'Vsak model se prenese posebej. Obdržite le tiste, ki jih uporabljate.',
+    downloaded: 'Preneseno',
+    catalogue: 'Katalog komponent',
+    modelsWindowOffline: 'Okno se osveži, ko storitev studia teče.',
+    catalogueUnreachable: 'Seznama prenosov ni bilo mogoče preveriti. Uporablja se shranjeni seznam.',
+    catalogueRejected: 'Nov seznam prenosov ni prestal preverjanja. Uporablja se shranjeni seznam.',
+    noBuild: 'Za ta računalnik ni pripravljene različice tega pogona.',
+    fineTuning: 'Fine nastavitve YuE2', fineTuningHint: 'Redko potrebno: spreminjajte eno vrednost za drugo. Če niste prepričani, pustite privzeto.', diagnostics: 'Diagnostika',
+    facts: { version: 'Različica pogona', available: 'Razpoložljiva različica', executable: 'Lastna izvršljiva datoteka', executableFile: 'Izvršljiva datoteka', computesOn: 'Računa na' },
+    words: { Compact: 'kompakten' },
+    sections: { models: 'Modeli in pogoni', modelsHint: 'Prenosi, kakovost, posodobitve in razširitve', engine: 'Zmogljivost', engineHint: 'Grafična kartica, pomnilnik, fine nastavitve in diagnostika', cloud: 'Oblak in omrežje', cloudHint: 'Ključ OpenRouter, posredniški strežnik in vir prenosov', yueSet: 'Vaš lastni nabor modelov YuE2', yueSetHint: 'Za vsako vlogo YuE2 sami izberite kvantizacijo. Pripravljene nabore najdete zgoraj na kartici YuE2.' },
+    about: {
+      local: 'Pesmi z vokalom iz besedila in sloga, z notnim zapisom, ki ga lahko urejate.',
+      'acestep-cpp': 'Hitro ustvarjanje pesmi in instrumentalov iz zamisli, priredbe in urejanje posameznih delov.',
+      'minimaxmusic-cpp': 'Dolgi posnetki iz podrobnega opisa in besedila.',
+      'audio.cpp': 'En pogon za veliko modelov, ki jih je mogoče prenesti posamično.',
+      hotstep: 'Priredbe z MuLaCover, Stable Audio 3 Medium in HeartMuLa 3B ter treniranje LoRA zanje.',
+      rvc: 'Zamenja glas v pesmi. Namesti se ločeno od orodja za učenje glasu.',
+    },
+  },
   de: {
     runtimeUpdateAvailable: 'Engine-Update verfügbar',
     ready: 'Bereit',
@@ -58,7 +87,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': 'Lange Tracks aus einer ausführlichen Beschreibung und Songtext.',
       'audio.cpp': 'Eine Engine für viele Modelle, die sich einzeln herunterladen lassen.',
       hotstep: 'Cover mit MuLaCover, Stable Audio 3 Medium und HeartMuLa 3B sowie LoRA-Training dafür.',
-      rvc: 'Ersetzt den Gesang eines fertigen Songs durch eine andere Stimme.',
+      rvc: 'Ersetzt die Gesangsstimme in einem Song. Wird getrennt vom Stimmtrainer installiert.',
     },
   },
   ru: {
@@ -87,7 +116,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': 'Длинные треки по подробному описанию и тексту.',
       'audio.cpp': 'Один движок для многих моделей; каждая модель качается отдельно.',
       hotstep: 'Каверы MuLaCover, Stable Audio 3 Medium и HeartMuLa 3B, обучение LoRA для них.',
-      rvc: 'Накладывает другой голос на готовую песню.',
+      rvc: 'Заменяет голос в песне. Этот движок устанавливается отдельно от тренера.',
     },
   },
   zh: {
@@ -116,7 +145,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': '根据详细描述和歌词生成长曲目。',
       'audio.cpp': '一个引擎运行多个模型；每个模型单独下载。',
       hotstep: 'MuLaCover 翻唱、Stable Audio 3 Medium 和 HeartMuLa 3B，以及它们的 LoRA 训练。',
-      rvc: '为完成的歌曲换上另一个声音。',
+      rvc: '替换歌曲中的人声。与声音训练工具分开安装。',
     },
   },
   ja: {
@@ -145,7 +174,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': '詳しい説明と歌詞から長い曲を作ります。',
       'audio.cpp': '1つのエンジンで多くのモデルを動かします。モデルは個別にダウンロード。',
       hotstep: 'MuLaCover のカバー、Stable Audio 3 Medium、HeartMuLa 3B とそれらの LoRA 学習。',
-      rvc: '完成した曲に別の声を重ねます。',
+      rvc: '曲の歌声を別の声に変えます。声の学習ツールとは別にインストールされます。',
     },
   },
   ko: {
@@ -174,7 +203,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': '자세한 설명과 가사로 긴 트랙을 만듭니다.',
       'audio.cpp': '하나의 엔진으로 여러 모델을 실행합니다. 모델은 각각 다운로드됩니다.',
       hotstep: 'MuLaCover 커버, Stable Audio 3 Medium, HeartMuLa 3B와 그 LoRA 학습.',
-      rvc: '완성된 곡에 다른 목소리를 입힙니다.',
+      rvc: '곡의 보컬을 다른 목소리로 바꿉니다. 목소리 학습 도구와 별도로 설치됩니다.',
     },
   },
   pt: {
@@ -203,7 +232,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': 'Faixas longas a partir de uma descrição detalhada e da letra.',
       'audio.cpp': 'Um motor para muitos modelos; cada modelo é baixado à parte.',
       hotstep: 'Covers MuLaCover, Stable Audio 3 Medium e HeartMuLa 3B, e treino de LoRA para eles.',
-      rvc: 'Coloca outra voz numa música pronta.',
+      rvc: 'Substitui a voz numa música. É instalado separadamente da ferramenta de treino de voz.',
     },
   },
   hu: {
@@ -233,7 +262,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': 'Hosszú sávok részletes leírásból és dalszövegből.',
       'audio.cpp': 'Egy motor több modellhez; mindegyik külön tölthető le.',
       hotstep: 'MuLaCover-feldolgozások, Stable Audio 3 Medium és HeartMuLa 3B, valamint LoRA tanítása ezekhez.',
-      rvc: 'Másik énekhang egy kész dalhoz.',
+      rvc: 'Lecseréli az énekhangot a dalban. A hang betanítására szolgáló eszköztől külön telepíthető.',
     },
   },
   it: {
@@ -263,7 +292,7 @@ export const engineCardText: Record<Language, typeof en> = {
       'minimaxmusic-cpp': 'Tracce lunghe da una descrizione dettagliata e dal testo.',
       'audio.cpp': 'Un solo motore per molti modelli; ogni modello si scarica a parte.',
       hotstep: 'Cover MuLaCover, Stable Audio 3 Medium e HeartMuLa 3B, e addestramento LoRA per essi.',
-      rvc: 'Mette un\'altra voce su un brano finito.',
+      rvc: 'Sostituisce la voce in un brano. Si installa separatamente dall’addestratore vocale.',
     },
   },
 };

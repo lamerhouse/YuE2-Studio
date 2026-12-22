@@ -164,6 +164,27 @@ export const soundWords = {
     centre: '스펙트럼 중심', spread: '스펙트럼 분산', edge: '롤오프', crest: '스펙트럼 파고율', flatness: '스펙트럼 평탄도', flux: '스펙트럼 플럭스',
     body: '중저역', mono: '모노 손실', width: '대역별 스테레오', band: '대역', power: '전력', quiet: '조용한 절반',
   },
+  sl: {
+    start: 'Analiziraj zvok', again: 'Izmeri znova', running: 'Merim posnetek …',
+    failed: 'Merjenje ni uspelo. Preverite datoteko in orodja za analizo.',
+    format: 'Potreben je stereo posnetek s 44,1 ali 48 kHz in vsaj 3 sekundami slišnega zvoka.',
+    tools: 'Analiza potrebuje MixLens in FFmpeg. Namestite orodja za analizo ali jih dodajte v PATH.',
+    busy: 'Analizira se drug posnetek. Poskusite znova potem.',
+    changed: 'Posnetek se je spremenil. Znova analizirajte trenutno različico.',
+    missing: 'Posnetek ni na voljo. Preverite datoteko v knjižnici.',
+    different: 'Različice orodij se razlikujejo od umerjanja. Vrednosti morda niso neposredno primerljive.',
+    rich: 'Bogatost zvoka', quality: 'Mastering', fullness: 'Polnost', motion: 'Spreminjanje', treble: 'Visoki toni', space: 'Prostor',
+    dynamics: 'Dinamika', peaks: 'Vrhovi', stereo: 'Stereo', tone: 'Spekter',
+    scope: 'Poskusni indeksi od 0 do 100. Osnova: 72 posnetkov FLAC, pretežno metal. Ni ocena glasbe.',
+    method: 'Razumevanje vrednosti', explain: 'Vsak indeks povpreči štiri enako utežene skupine. Bogatost zvoka zajema frekvenčno pokritost, spremembe barve zvoka, visoke tone in stereo širino. Višja vrednost masteringa pomeni manj merljivih tveganj. Širše ali svetlejše ni nujno boljše.',
+    listen: 'Mesta za poslušanje', dense: 'Najgostejše mesto', loud: 'Najglasnejše mesto', peak: 'Najvišji vrh',
+    flat: 'Prvi sploščeni vrh', phase: 'Najnižja korelacija', bright: 'Najsvetlejše mesto', texture: 'Najmočnejša sprememba barve zvoka',
+    details: 'Izmerjene vrednosti', range: 'Razpon 72 posnetkov FLAC, ne ciljni obseg',
+    balance: 'Ravnovesje L/D', negative: 'Negativna korelacija', flatRuns: 'Sploščeni vrhovi', overs: 'Vrhovi nad 0 dBTP',
+    coverage: 'Učinkoviti pasovi', variability: 'Spreminjanje zvoka', sections: 'Med deli', highIqr: 'Visoki toni · IQR',
+    centre: 'Spektralno težišče', spread: 'Spektralna razpršenost', edge: 'Roll-off', crest: 'Spektralni temenski faktor', flatness: 'Spektralna ploskost', flux: 'Spektralni tok',
+    body: 'Spodnji srednji toni', mono: 'Izguba v mono', width: 'Stereo po pasovih', band: 'Pas', power: 'Moč', quiet: 'Tišja polovica',
+  },
   it: {
     start: 'Analizza il suono', again: 'Analizza di nuovo', running: 'Misurazione della registrazione…',
     failed: 'Impossibile misurare questa registrazione. Controlla il file e gli strumenti di analisi.',
@@ -185,4 +206,4 @@ export const soundWords = {
     centre: 'Centroide spettrale', spread: 'Dispersione spettrale', edge: 'Roll-off', crest: 'Fattore di cresta spettrale', flatness: 'Piattezza', flux: 'Flusso spettrale',
     body: 'Medio-bassi', mono: 'Perdita in mono', width: 'Stereo per banda', band: 'Banda', power: 'Potenza', quiet: 'Metà più tranquilla',
   },
-} satisfies Record<Language, SoundWords>;
+} satisfies Record<Language | 'sl', SoundWords>;

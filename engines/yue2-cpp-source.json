@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/timoncool/yue2.cpp.git",
-  "commit": "90bbf9a48a62384d4f9b14191f578e5cb72459dd",
+  "commit": "6b3e926f265d2f5a8773b7d3bd46659ad65c7076",
   "license": "MIT",
   "build": {
     "windows": "buildcuda.cmd",

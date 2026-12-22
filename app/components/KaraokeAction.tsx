@@ -3,11 +3,13 @@ import { Loader2, Mic2 } from 'lucide-react';
 import { ErrorNote } from './kit/ErrorNote';
 import { Notice } from './kit/Notice';
 import { SecondaryButton } from './kit/Buttons';
+import Combobox from './kit/Combobox';
 import { WorkProgress } from './WorkProgress';
 import { failureStrings } from '../i18n/failures';
 import { karaokeStatusChanged, useKaraokeStatus } from '../services/studioQueries';
 import { hasSungLines, knownKaraokeReason, recogniseLyricsFrom, refusalReason } from '../services/karaoke';
 import { toolResultStrings } from '../i18n/toolResult';
+import { toolsPageStrings } from '../i18n/toolsPage';
 import { formatSize } from '../services/fileSize';
 import { useI18n } from '../context/I18nContext';
 import { mapNativeLibrarySong } from '../services/nativeLibrary';
@@ -20,8 +22,14 @@ type ActionFailure = { songId: string } & (
     | { kind: 'other'; text: string; detail: string }
 );
 
+const vocalLanguages = [
+    'ru', 'en', 'uk', 'be', 'kk', 'zh', 'ja', 'ko', 'pt', 'es', 'de', 'fr', 'it', 'pl', 'cs', 'nl', 'sv', 'fi', 'no',
+    'da', 'tr', 'el', 'he', 'ar', 'fa', 'hi', 'id', 'vi', 'th', 'hu', 'ro', 'bg', 'sr', 'hr', 'lt', 'lv', 'et',
+];
+
 const lyricsConflictText = {
     de: 'Der erkannte Text wurde nicht übernommen, weil der Song bereits einen Text hat.',
+    sl: 'Razpoznano besedilo ni bilo prevzeto, ker pesem že ima besedilo.',
     en: 'The recognised words were not applied because the song already has lyrics.',
     ru: 'Распознанные слова не применены: у песни уже есть текст.',
     zh: '这首歌已有歌词，因此未应用识别出的歌词。',
@@ -52,6 +60,7 @@ export const KaraokeAction: React.FC<{
     const [failure, setFailure] = useState<ActionFailure | null>(null);
     const [trainingBusySongId, setTrainingBusySongId] = useState<string | null>(null);
     const [nothingHeardSongId, setNothingHeardSongId] = useState<string | null>(null);
+    const [languageChoices, setLanguageChoices] = useState(() => new Map<string, string>());
     const [lyricsConflictSongId, setLyricsConflictSongId] = useState<string | null>(null);
     const [updatedLyrics, setUpdatedLyrics] = useState<{ songId: string; previous: string; lyrics: string; fromMix: boolean } | null>(null);
 
@@ -181,8 +190,19 @@ export const KaraokeAction: React.FC<{
     if (!song.audioUrl) return null;
 
     if (!lyrics.trim()) {
+        const strings = toolsPageStrings[language];
+        const names = new Intl.DisplayNames([language], { type: 'language' });
+        const { vocal_language, recipe, parameters } = song.generationParams ?? {};
+        let hint = vocal_language;
+        if (hint === undefined && recipe && typeof recipe === 'object' && !Array.isArray(recipe)
+            && 'family' in recipe && recipe.family === 'ace_music'
+            && parameters && typeof parameters === 'object' && !Array.isArray(parameters) && 'language' in parameters) {
+            hint = parameters.language;
+        }
+        const code = typeof hint === 'string' ? hint.trim().toLowerCase() : '';
+        const vocalLanguage = languageChoices.get(song.id) ?? (vocalLanguages.includes(code) ? code : '');
         const recognise = () => attempt('words', async () => {
-            const { text: words, source } = await recogniseLyricsFrom({ songId: song.id });
+            const { text: words, source } = await recogniseLyricsFrom({ songId: song.id }, vocalLanguage || undefined);
             if (!words.trim()) {
                 setNothingHeardSongId(song.id);
                 return;
@@ -209,10 +229,21 @@ export const KaraokeAction: React.FC<{
                 {nothingHeardSongId === song.id
                     ? <Notice tone="info" variant="plain" text={t('karaokeNoWordsHeard')} />
                     : (
-                        <SecondaryButton className="w-full" disabled={step !== null} onClick={() => void recognise()}>
-                            {step === 'words' ? <Loader2 size={14} className="animate-spin" /> : <Mic2 size={14} />}
-                            {step === 'words' ? t('karaokeRecognisingWords') : t('karaokeRecogniseWords')}
-                        </SecondaryButton>
+                        <>
+                            <div className="min-w-0 space-y-1">
+                                <div className="text-[12px] text-[var(--color-muted)]">{strings.language}</div>
+                                <Combobox key={`${song.id}:${step !== null}`} label={strings.language} value={vocalLanguage} disabled={step !== null}
+                                    options={[
+                                        { value: '', label: strings.autoLanguage },
+                                        ...vocalLanguages.map(value => ({ value, label: names.of(value) ?? value })),
+                                    ]}
+                                    onChange={value => setLanguageChoices(previous => new Map(previous).set(song.id, value))} />
+                            </div>
+                            <SecondaryButton className="w-full" disabled={step !== null} onClick={() => void recognise()}>
+                                {step === 'words' ? <Loader2 size={14} className="animate-spin" /> : <Mic2 size={14} />}
+                                {step === 'words' ? t('karaokeRecognisingWords') : t('karaokeRecogniseWords')}
+                            </SecondaryButton>
+                        </>
                     )}
                 {trainingBusy && <Notice tone="info" text={t('karaokeBusyTraining')} />}
                 {lyricsConflict}

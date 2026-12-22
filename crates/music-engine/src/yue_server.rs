@@ -217,6 +217,7 @@ pub struct YueModelFiles {
     pub vae_decoder: Option<PathBuf>,
     /// SheetSage2; without it the engine has no `/transcribe` route.
     pub transcriber: Option<PathBuf>,
+    pub tokenizer: Option<PathBuf>,
     /// The folder of adapters requests may name; without it they name none.
     pub adapters: Option<PathBuf>,
     /// The decoder adapter merged under every render, beneath the request's.
@@ -281,6 +282,61 @@ pub enum ChildGpu<'a> {
 
 pub const VULKAN_SUBMIT_LIMIT_ENV: &str = "GGML_VK_MAX_NODES_PER_SUBMIT";
 
+/// Variables that hide, reorder or multiply the devices HIP and ggml list: ggml names its devices `ROCm<n>` after the
+/// HIP ordinal unless `GGML_CUDA_DEVICES` makes virtual ones.
+pub const HIP_DEVICE_VARIABLES: [&str; 6] = [
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "GGML_CUDA_DEVICES",
+];
+
+/// One device as the HIP runtime lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HipDevice {
+    /// The HIP ordinal, which ggml names `ROCm<ordinal>`.
+    pub ordinal: u32,
+    /// `hipDeviceGetPCIBusId`, as `domain:bus:device.function` in hexadecimal.
+    pub pci: String,
+    pub name: String,
+    /// `hipDeviceTotalMem`, which ggml logs as the device's VRAM.
+    pub memory_bytes: u64,
+}
+
+impl HipDevice {
+    fn startup_tolerance_mib(&self) -> u64 {
+        ((self.memory_bytes >> 20) / 50).max(64)
+    }
+
+    /// The engine logs name and VRAM but not PCI. Reject overlapping startup
+    /// signatures before an ordinal change could pass the final log check.
+    pub fn require_unique_startup_identity(&self, devices: &[Self]) -> std::result::Result<(), String> {
+        for other in devices {
+            if other.ordinal != self.ordinal && other.name.trim() == self.name.trim()
+                && (other.memory_bytes >> 20).abs_diff(self.memory_bytes >> 20)
+                    <= self.startup_tolerance_mib() + other.startup_tolerance_mib()
+            {
+                return Err(format!("The engine cannot distinguish {} at PCI {} from PCI {} at startup",
+                    self.name, self.pci, other.pci));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The device environment of every process that loads HIP for the studio, the engine and the device probe alike, so
+/// both see the same ordinals: inherited device variables removed, and with `visible`, the one ordinal left.
+pub fn apply_hip_devices(command: &mut Command, visible: Option<u32>) {
+    for variable in HIP_DEVICE_VARIABLES {
+        command.env_remove(variable);
+    }
+    if let Some(ordinal) = visible {
+        command.env("HIP_VISIBLE_DEVICES", ordinal.to_string());
+    }
+}
+
 pub fn apply_child_gpu(command: &mut Command, gpu: ChildGpu<'_>) {
     match gpu {
         ChildGpu::Cuda(uuid) => {
@@ -331,6 +387,9 @@ pub struct YueServerOptions {
     /// loads, passed as `YUE_CUDA_BACKEND`; none off CUDA. A release keeps
     /// one CUDA backend per toolkit in folders of their own.
     pub cuda_folder: Option<&'static str>,
+    /// The card HIP computes on, matched to the chosen card by its PCI address: the only device the engine is shown,
+    /// so it is `ROCm0` there. None keeps the runtime's own device order.
+    pub hip_device: Option<HipDevice>,
     /// Anything else the engine accepts as a launch flag, as the line the user
     /// typed it - split like a shell would when the process starts. It is
     /// appended after every flag above, so it can also override one of them.
@@ -495,6 +554,7 @@ impl YueServerLocation {
             backbone: canonical_file(&models.backbone, "YuE2 backbone")?,
             vae: canonical_file(&models.vae, "YuE2 VAE")?,
             vae_decoder: models.vae_decoder.map(|path| canonical_file(&path, "YuE2 VAE decoder")).transpose()?,
+            tokenizer: models.tokenizer.map(|path| canonical_file(&path, "YuE2 audio tokenizer")).transpose()?,
             transcriber: models
                 .transcriber
                 .map(|path| canonical_file(&path, "SheetSage2 transcriber"))
@@ -557,6 +617,10 @@ impl YueServerLaunchConfig {
         if let Some(transcriber) = &self.models.transcriber {
             arguments.push("--transcriber".into());
             arguments.push(strip_verbatim(transcriber).into());
+        }
+        if let Some(tokenizer) = &self.models.tokenizer {
+            arguments.push("--tokenizer".into());
+            arguments.push(strip_verbatim(tokenizer).into());
         }
         if let Some(adapters) = &self.models.adapters {
             arguments.push("--adapters".into());
@@ -665,9 +729,7 @@ impl YueServerSupervisor {
             command.env("ROCBLAS_USE_HIPBLASLT", "0");
             #[cfg(windows)]
             command.env("ROCBLAS_TENSILE_LIBPATH", hip_tensile_directory(&self.config.executable)?);
-            for variable in ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION"] {
-                command.env_remove(variable);
-            }
+            apply_hip_devices(&mut command, self.config.options.hip_device.as_ref().map(|device| device.ordinal));
         }
         if let Some(directory) = self.config.executable.parent() {
             command.current_dir(directory);
@@ -695,8 +757,7 @@ impl YueServerSupervisor {
         configure_child_process(&mut command);
         // Through `spawn_dying_with_parent`, not `Command::spawn`: the engine must
         // not outlive a studio that is killed rather than closed.
-        let process = music_core::process::spawn_dying_with_parent(command)
-            .map_err(|error| spawn_error(&self.config.executable, error))?;
+        let process = music_core::process::spawn_dying_with_parent(command).map_err(spawn_error)?;
         // The engine must not outlive the studio, however the studio ends.
         music_core::process::adopt(&process);
         self.paused = false;
@@ -705,11 +766,30 @@ impl YueServerSupervisor {
     }
 
     fn finish_startup(&mut self, startup_wait: StartupWait) -> Result<StartOutcome> {
-        if let Err(error) = self.wait_until_healthy(startup_wait) {
+        if let Err(error) = self.wait_until_healthy(startup_wait).and_then(|()| self.check_hip_device()) {
             let _ = self.stop(Duration::from_secs(1));
             return Err(error);
         }
         Ok(StartOutcome::Started)
+    }
+
+    /// A start on a matched HIP card computes there only if the engine itself lists that one card: the device list
+    /// ggml logged while it started must hold one device, of the probed name and memory, and no virtual ones.
+    fn check_hip_device(&mut self) -> Result<()> {
+        let options = &self.config.options;
+        let Some(expected) = options.hip_device.as_ref().filter(|_| options.backend == ComputeBackend::Hip) else {
+            return Ok(());
+        };
+        let child = self.child.as_mut().context("No studio-owned yue-server process to check")?;
+        let end = child.log.metadata().context("inspect yue-server startup log for the ROCm devices")?.len();
+        child.log.seek(SeekFrom::Start(child.output_start)).context("seek to yue-server startup output")?;
+        let mut bytes = Vec::new();
+        (&mut child.log).take(end.saturating_sub(child.output_start).min(4 << 20)).read_to_end(&mut bytes)
+            .context("read yue-server startup output")?;
+        check_rocm_devices(&String::from_utf8_lossy(&bytes), expected)
+            .map_err(|reason| anyhow::anyhow!("The engine did not start on the HIP card the studio chose ({}, PCI {}): {reason}. Choose Vulkan or Auto.", expected.name, expected.pci))?;
+        note_in_log(&format!("ROCm0 name and memory match the HIP probe for {} at PCI {}", expected.name, expected.pci));
+        Ok(())
     }
 
     /// Asks for the upstream graceful shutdown, then forces the process down
@@ -1067,6 +1147,50 @@ fn request_graceful_shutdown(child: &Child) -> Result<()> {
     Ok(())
 }
 
+/// The ROCm devices ggml lists as it starts (`ggml_cuda_init`), as (ordinal, name, MiB), and whether it emulates
+/// virtual devices; none when the output holds no such list.
+fn rocm_devices(text: &str) -> Option<(Vec<(u32, String, u64)>, bool)> {
+    let mut lines = text.lines().skip_while(|line| !(line.contains("ggml_cuda_init: found ") && line.contains(" ROCm devices")));
+    let (_, header) = lines.next()?.split_once("ggml_cuda_init: found ")?;
+    let count: usize = header.split_once(" ROCm devices")?.0.parse().ok()?;
+    let mut emulated = false;
+    let mut devices = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line.contains("ggml_cuda_init: emulating ") {
+            emulated = true;
+            continue;
+        }
+        let Some((ordinal, description)) = line.strip_prefix("Device ").and_then(|rest| rest.split_once(": ")) else { break };
+        let Ok(ordinal) = ordinal.parse() else { break };
+        // `<name>, <arch> (0x<id>), VMM: <yes|no>, Wave Size: <n>, VRAM: <n> MiB`
+        let Some((head, _)) = description.split_once(", VMM: ") else { break };
+        let Some((name, _arch)) = head.rsplit_once(", ") else { break };
+        let Some(mib) = description.rsplit_once("VRAM: ").and_then(|(_, rest)| rest.strip_suffix(" MiB")?.parse().ok()) else { break };
+        devices.push((ordinal, name.to_owned(), mib));
+    }
+    (emulated || devices.len() == count).then_some((devices, emulated))
+}
+
+/// Whether the engine's own ROCm list is the one matched card: one physical device, no virtual ones, of the name
+/// and memory the HIP probe read for it. The memory may differ by a little (an integrated card's share of the
+/// system memory moves), never by another card's.
+fn check_rocm_devices(text: &str, expected: &HipDevice) -> std::result::Result<(), String> {
+    let (devices, emulated) = rocm_devices(text).ok_or("the engine logged no ROCm device list")?;
+    if emulated {
+        return Err("the engine emulates virtual ROCm devices (GGML_CUDA_DEVICES)".into());
+    }
+    let [(0, name, mib)] = devices.as_slice() else {
+        let listed: Vec<_> = devices.iter().map(|(ordinal, name, _)| format!("ROCm{ordinal}: {name}")).collect();
+        return Err(format!("the engine lists {} instead of the one card", if listed.is_empty() { "no device".into() } else { listed.join(", ") }));
+    };
+    let expected_mib = expected.memory_bytes >> 20;
+    if name.trim() != expected.name.trim() || mib.abs_diff(expected_mib) > expected.startup_tolerance_mib() {
+        return Err(format!("the engine's ROCm0 is {name} with {mib} MiB, the probe read {} with {expected_mib} MiB", expected.name));
+    }
+    Ok(())
+}
+
 /// The last error from this attempt, not a warning or an older attempt in the same log.
 fn startup_error_of_this_start(log: &mut fs::File, output_start: u64) -> Result<Option<String>> {
     let end = log.metadata().context("inspect yue-server startup log for errors")?.len();
@@ -1102,12 +1226,23 @@ fn last_startup_line(log: &mut fs::File, output_start: u64) -> Result<String> {
     Ok(last_line)
 }
 
-fn spawn_error(executable: &Path, error: std::io::Error) -> anyhow::Error {
+fn spawn_error(error: std::io::Error) -> anyhow::Error {
     if music_core::process::blocked_by_app_control(None, Some(&error)) {
-        anyhow::Error::new(error).context(music_core::process::APP_CONTROL_BLOCKED)
-    } else {
-        anyhow::Error::new(error).context(format!("start yue-server {}", executable.display()))
+        return anyhow::Error::new(error).context(music_core::process::APP_CONTROL_BLOCKED);
     }
+    let code = error.raw_os_error();
+    let reason = match error.kind() {
+        #[cfg(windows)]
+        _ if matches!(code, Some(193 | 216)) => "invalid executable",
+        std::io::ErrorKind::NotFound => "not found",
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        _ => "OS refused",
+    };
+    let message = match code {
+        Some(code) => format!("start yue-server: {reason} (OS error {code})"),
+        None => format!("start yue-server: {reason}"),
+    };
+    anyhow::Error::new(error).context(message)
 }
 
 /// Keep the processor capabilities even if Windows never supplies an Event 1000.
@@ -1213,13 +1348,39 @@ mod tests {
 
     #[test]
     fn engine_spawn_diagnoses_app_control_refusals() {
-        let executable = Path::new(EXECUTABLE);
-        let blocked = spawn_error(executable, std::io::Error::from_raw_os_error(4551));
+        let blocked = spawn_error(std::io::Error::from_raw_os_error(4551));
         assert_eq!(blocked.to_string(), music_core::process::APP_CONTROL_BLOCKED);
+        assert_eq!(blocked.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(4551));
+    }
 
-        let missing = spawn_error(executable, std::io::Error::from_raw_os_error(2));
-        assert_eq!(missing.to_string(), format!("start yue-server {EXECUTABLE}"));
-        assert_eq!(missing.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(2));
+    #[test]
+    fn engine_spawn_reports_os_codes_and_keeps_the_cause() {
+        for (code, reason) in [
+            (2, "not found"),
+            #[cfg(windows)]
+            (5, "permission denied"),
+            #[cfg(unix)]
+            (libc::EACCES, "permission denied"),
+            #[cfg(windows)]
+            (193, "invalid executable"),
+            #[cfg(windows)]
+            (216, "invalid executable"),
+            #[cfg(not(windows))]
+            (193, "OS refused"),
+            (99999, "OS refused"),
+        ] {
+            let error = spawn_error(std::io::Error::from_raw_os_error(code));
+            assert_eq!(error.to_string(), format!("start yue-server: {reason} (OS error {code})"));
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(code));
+        }
+    }
+
+    #[test]
+    fn engine_spawn_keeps_private_details_only_in_the_cause() {
+        let secret = r"secret: C:\Users\Анна Иванова!\yue-server.exe";
+        let error = spawn_error(std::io::Error::other(secret));
+        assert_eq!(error.to_string(), "start yue-server: OS refused");
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().to_string(), secret);
     }
 
     #[test]
@@ -1335,6 +1496,7 @@ mod tests {
                 vae: root.join("v.gguf"),
                 vae_decoder: None,
                 transcriber: None,
+                tokenizer: None,
                 adapters: None,
                 companion: root.join("c.safetensors"),
             },
@@ -1426,7 +1588,7 @@ mod tests {
     fn resolves_bundled_runtime_and_names_every_model_on_the_command_line() {
         let root = fresh_directory("runtime");
         fs::write(root.join(EXECUTABLE), b"test").unwrap();
-        for name in ["b.gguf", "v.gguf", "d.gguf", "t.gguf", "c.safetensors"] {
+        for name in ["b.gguf", "v.gguf", "d.gguf", "t.gguf", "audio tokenizer.gguf", "c.safetensors"] {
             fs::write(root.join(name), b"gguf").unwrap();
         }
         fs::create_dir_all(root.join("adapters")).unwrap();
@@ -1442,6 +1604,7 @@ mod tests {
             vae: root.join("v.gguf"),
             vae_decoder: Some(root.join("d.gguf")),
             transcriber: Some(root.join("t.gguf")),
+            tokenizer: Some(root.join("audio tokenizer.gguf")),
             adapters: Some(root.join("adapters")),
             companion: root.join("c.safetensors"),
         })
@@ -1453,6 +1616,8 @@ mod tests {
         assert!(arguments[flag("--vae") + 1].ends_with("v.gguf"));
         assert!(arguments[flag("--vae-decoder") + 1].ends_with("d.gguf"));
         assert!(arguments[flag("--transcriber") + 1].ends_with("t.gguf"));
+        assert_eq!(config.models.tokenizer, Some(fs::canonicalize(root.join("audio tokenizer.gguf")).unwrap()));
+        assert!(arguments[flag("--tokenizer") + 1].ends_with("audio tokenizer.gguf"));
         assert!(arguments[flag("--adapters") + 1].ends_with("adapters"));
         assert!(arguments[flag("--companion") + 1].ends_with("c.safetensors"));
         assert_eq!(arguments[flag("--port") + 1], DEFAULT_PORT.to_string());
@@ -1468,7 +1633,7 @@ mod tests {
         fs::write(root.join(EXECUTABLE), b"test").unwrap();
         let config = |folder| YueServerLaunchConfig {
             executable: root.join(EXECUTABLE),
-            models: YueModelFiles { backbone: root.join("b.gguf"), vae: root.join("v.gguf"), vae_decoder: None, transcriber: None, adapters: None, companion: root.join("c.safetensors") },
+            models: YueModelFiles { backbone: root.join("b.gguf"), vae: root.join("v.gguf"), vae_decoder: None, transcriber: None, tokenizer: None, adapters: None, companion: root.join("c.safetensors") },
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT,
             options: YueServerOptions { cuda_folder: folder, ..Default::default() },
@@ -1503,6 +1668,7 @@ mod tests {
             clamp_fp16: true,
             kv_q8: true,
             cuda_folder: None,
+            hip_device: None,
             extra_args: String::new(),
         }
         .arguments();
@@ -1526,7 +1692,7 @@ mod tests {
     fn gpu_launch_uses_vulkan_argument_or_cuda_environment_for_each_start() {
         let mut config = YueServerLaunchConfig {
             executable: EXECUTABLE.into(),
-            models: YueModelFiles { backbone: "b.gguf".into(), vae: "v.gguf".into(), vae_decoder: None, transcriber: None, adapters: None, companion: "c.safetensors".into() },
+            models: YueModelFiles { backbone: "b.gguf".into(), vae: "v.gguf".into(), vae_decoder: None, transcriber: None, tokenizer: None, adapters: None, companion: "c.safetensors".into() },
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT,
             options: YueServerOptions {
@@ -1577,6 +1743,53 @@ mod tests {
     }
 
     #[test]
+    fn every_hip_process_drops_inherited_device_variables_and_shows_only_the_matched_ordinal() {
+        let mut command = Command::new(EXECUTABLE);
+        apply_hip_devices(&mut command, None);
+        let removed: Vec<_> = command.get_envs().filter(|(_, value)| value.is_none()).map(|(key, _)| key.to_owned()).collect();
+        assert_eq!(removed.len(), HIP_DEVICE_VARIABLES.len());
+        for variable in ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "HSA_OVERRIDE_GFX_VERSION", "GGML_CUDA_DEVICES"] {
+            assert!(removed.iter().any(|key| key == variable), "{variable} is not removed");
+        }
+        let mut command = Command::new(EXECUTABLE);
+        apply_hip_devices(&mut command, Some(1));
+        assert_eq!(command.get_envs().filter(|(_, value)| value.is_some()).collect::<Vec<_>>(),
+            [(std::ffi::OsStr::new("HIP_VISIBLE_DEVICES"), Some(std::ffi::OsStr::new("1")))]);
+        assert!(command.get_envs().any(|(key, value)| key == "GGML_CUDA_DEVICES" && value.is_none()));
+    }
+
+    #[test]
+    fn a_matched_hip_start_must_list_exactly_the_probed_card() {
+        let xtx = HipDevice { ordinal: 1, pci: "0000:03:00.0".into(), name: "AMD Radeon RX 7900 XTX".into(), memory_bytes: 24560 << 20 };
+        let start = "[studio] ---- starting yue-server.exe ----\n";
+        let one = format!("{start}ggml_cuda_init: found 1 ROCm devices (Total VRAM: 24560 MiB):\n  \
+            Device 0: AMD Radeon RX 7900 XTX, gfx1100 (0x1100), VMM: no, Wave Size: 32, VRAM: 24560 MiB\n\
+            load_backend: loaded ROCm backend from ggml-hip.dll\n[Load] Self-test on ROCm0: ok (259.6 ms)\n");
+        assert_eq!(check_rocm_devices(&one, &xtx), Ok(()));
+        // Both cards listed: the HIP_VISIBLE_DEVICES the studio set did not hold.
+        let both = format!("{start}ggml_cuda_init: found 2 ROCm devices (Total VRAM: 69271 MiB):\n  \
+            Device 0: AMD Radeon(TM) Graphics, gfx1036 (0x1036), VMM: no, Wave Size: 32, VRAM: 44711 MiB\n  \
+            Device 1: AMD Radeon RX 7900 XTX, gfx1100 (0x1100), VMM: no, Wave Size: 32, VRAM: 24560 MiB\n");
+        assert!(check_rocm_devices(&both, &xtx).unwrap_err().contains("ROCm0: AMD Radeon(TM) Graphics, ROCm1: AMD Radeon RX 7900 XTX"));
+        // The one device shown is another card.
+        let igpu = format!("{start}ggml_cuda_init: found 1 ROCm devices (Total VRAM: 44711 MiB):\n  \
+            Device 0: AMD Radeon(TM) Graphics, gfx1036 (0x1036), VMM: no, Wave Size: 32, VRAM: 44711 MiB\n");
+        assert!(check_rocm_devices(&igpu, &xtx).unwrap_err().contains("AMD Radeon(TM) Graphics"));
+        // Same name, another card's memory.
+        assert!(check_rocm_devices(&one, &HipDevice { memory_bytes: 16368 << 20, ..xtx.clone() }).is_err());
+        // An integrated card's memory moving a little is still the card.
+        let shared = HipDevice { ordinal: 0, pci: "0000:0f:00.0".into(), name: "AMD Radeon(TM) Graphics".into(), memory_bytes: 44749 << 20 };
+        assert_eq!(check_rocm_devices(&igpu, &shared), Ok(()));
+        // Virtual devices, or no list at all.
+        let virtual_devices = format!("{start}ggml_cuda_init: found 1 ROCm devices (Total VRAM: 24560 MiB):\n\
+            ggml_cuda_init: emulating 2 virtual device(s) on 1 physical device(s) (GGML_CUDA_DEVICES)\n  \
+            Device 0: AMD Radeon RX 7900 XTX, gfx1100 (0x1100), VMM: no, Wave Size: 32, VRAM: 12280 MiB\n  \
+            Device 1: AMD Radeon RX 7900 XTX, gfx1100 (0x1100), VMM: no, Wave Size: 32, VRAM: 12280 MiB\n");
+        assert!(check_rocm_devices(&virtual_devices, &xtx).unwrap_err().contains("virtual"));
+        assert!(check_rocm_devices("[Load] Self-test on Vulkan0: ok\n", &xtx).unwrap_err().contains("no ROCm device list"));
+    }
+
+    #[test]
     fn an_extra_argument_line_is_split_like_a_shell_would() {
         assert_eq!(split_extra_args("").unwrap(), Vec::<String>::new());
         assert_eq!(split_extra_args("   \n ").unwrap(), Vec::<String>::new());
@@ -1594,22 +1807,30 @@ mod tests {
     fn a_missing_model_is_refused_before_anything_starts() {
         let root = fresh_directory("missing");
         fs::write(root.join(EXECUTABLE), b"test").unwrap();
-        let result = YueServerLocation {
+        let location = YueServerLocation {
             bundle_root: root.clone(),
             configured_executable: None,
             host: None,
             port: None,
             options: YueServerOptions::default(),
-        }
-        .resolve(YueModelFiles {
-            backbone: root.join("absent.gguf"),
-            vae: root.join("absent.gguf"),
+        };
+        let mut models = YueModelFiles {
+            backbone: root.join("b.gguf"),
+            vae: root.join("v.gguf"),
             vae_decoder: None,
             transcriber: None,
+            tokenizer: None,
             adapters: None,
-            companion: root.join("absent.safetensors"),
-        });
-        assert!(result.unwrap_err().to_string().contains("backbone"));
+            companion: root.join("c.safetensors"),
+        };
+        assert!(location.clone().resolve(models.clone()).unwrap_err().to_string().contains("backbone"));
+        for path in [&models.backbone, &models.vae, &models.companion] {
+            fs::write(path, b"test").unwrap();
+        }
+        let config = location.clone().resolve(models.clone()).unwrap();
+        assert!(!config.arguments().iter().any(|arg| arg == "--tokenizer"));
+        models.tokenizer = Some(root.join("missing tokenizer.gguf"));
+        assert!(location.resolve(models).unwrap_err().to_string().contains("tokenizer"));
         fs::remove_dir_all(root).unwrap();
     }
 

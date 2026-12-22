@@ -1,5 +1,5 @@
-//! Splitting a finished track into stems: HT-Demucs 6s on audio.cpp's server
-//! (six stems of 44.1 kHz stereo, the server cuts and joins the segments
+//! Splitting a finished track into stems: HT-Demucs 6s, BS-RoFormer-SW or DeFormer on audio.cpp's server
+//! (44.1 kHz stereo, the server cuts and joins the segments
 //! itself), or Mel-Band RoFormer through Dub Studio's separator for the vocals
 //! and the rest.
 
@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::downloads::{Asset, AssetKind, Downloader};
 
+pub(crate) mod active;
+
 /// What a separation run should produce, and on what.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,22 +21,50 @@ pub struct SeparationConfig {
     /// Graphics card or processor. "auto" takes the card when there is one,
     /// which is the difference between a minute and ten.
     pub runtime: crate::lyrics_sync::OnnxFlavour,
-    /// Which stems to keep. Every one still costs the same run - the model
-    /// returns all six - but writing only what the user wants keeps the
-    /// library from filling with silence they never asked for.
+    /// Which stems to keep from the full model output.
     pub stems: Vec<String>,
-    /// Which separator runs: HT-Demucs for six stems, Mel-Band RoFormer for the
-    /// vocals and the rest. It also separates the vocals the vocals-only mode
-    /// and training take.
     pub engine: Engine,
+    pub overlap_seconds: f32,
+    pub num_overlap: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Engine {
     #[default]
     Htdemucs,
     Roformer,
+    DeformerS,
+    DeformerM,
+    BsRoformerSw,
+}
+
+impl Engine {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Htdemucs, Self::Roformer, Self::DeformerS, Self::DeformerM, Self::BsRoformerSw,
+    ];
+
+    pub(crate) fn profile(self) -> (&'static str, &'static str, &'static [&'static str]) {
+        match self {
+            Self::Htdemucs => ("htdemucs", "HT-Demucs", &STEMS),
+            Self::Roformer => ("roformer", "Mel-Band RoFormer", &ROFORMER_STEMS),
+            Self::DeformerS => ("deformer_s", "DeFormer S", &DEFORMER_STEMS),
+            Self::DeformerM => ("deformer_m", "DeFormer M", &DEFORMER_STEMS),
+            Self::BsRoformerSw => ("bs_roformer_sw", "BS-RoFormer-SW", &SW_STEMS),
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|engine| engine.profile().0 == id)
+    }
+
+    pub(crate) fn asset(self) -> Result<&'static Asset> {
+        match self {
+            Self::Htdemucs => crate::components::asset("htdemucs-6s"),
+            Self::Roformer => crate::components::asset("roformer"),
+            _ => Ok(StemWeights::from_id(self.profile().0)?.asset()),
+        }
+    }
 }
 
 impl Default for SeparationConfig {
@@ -45,11 +75,47 @@ impl Default for SeparationConfig {
             runtime: crate::lyrics_sync::OnnxFlavour::Auto,
             stems: STEMS.iter().map(|stem| (*stem).to_string()).collect(),
             engine: Engine::Htdemucs,
+            overlap_seconds: 2.0,
+            num_overlap: 2,
         }
     }
 }
 
 
+
+impl SeparationConfig {
+    pub(crate) fn normalize(&mut self) -> Result<()> {
+        if !(0.0..=3.9).contains(&self.overlap_seconds) {
+            bail!("DeFormer overlap must be between 0 and 3.9 seconds");
+        }
+        if !matches!(self.num_overlap, 1 | 2 | 4 | 8) {
+            bail!("BS-RoFormer-SW num_overlap must be 1, 2, 4 or 8");
+        }
+        let offered = self.engine.profile().2;
+        let mut seen = std::collections::HashSet::new();
+        self.stems.retain(|name| offered.contains(&name.as_str()) && seen.insert(name.clone()));
+        if self.stems.is_empty() {
+            self.stems.extend(offered.iter().copied().map(str::to_owned));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn separate_acpp(
+        &self, separator: &Separator, acpp: &crate::acpp::Acpp, audio: &[f32],
+        build: acpp_server::asset::Build, stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Separated> {
+        if stop() {
+            bail!("stopped");
+        }
+        match self.engine {
+            Engine::Htdemucs => separate_htdemucs(acpp, &separator.model_path(), audio, build, stop),
+            Engine::Roformer => bail!("Mel-Band RoFormer requires BSRoformer.cpp"),
+            engine => StemWeights::from_id(engine.profile().0)?.separate(
+                separator, acpp, audio, self.overlap_seconds, self.num_overlap, build, stop,
+            ),
+        }
+    }
+}
 
 pub fn model() -> &'static Asset {
     crate::components::required("htdemucs-6s")
@@ -314,6 +380,297 @@ pub fn separate_htdemucs(
     Ok(Separated { stems, used_gpu: crate::acpp::on_card(build) })
 }
 
+pub const DEFORMER_STEMS: [&str; 12] = [
+    "drums", "bass", "vocals", "piano", "ac_guitar", "e_guitar",
+    "wind", "pitched_perc", "keys", "sitar", "sfx", "strings",
+];
+
+pub(super) const STEM_FAMILIES: [&[&str]; 3] = [&STEMS, &ROFORMER_STEMS, &DEFORMER_STEMS];
+
+pub(super) fn known_stems() -> &'static [&'static str] {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names = Vec::new();
+        for &name in STEM_FAMILIES.into_iter().flatten() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    })
+}
+
+pub(crate) enum StemFamily {
+    Deformer,
+    BsRoformerSw,
+}
+
+pub(crate) fn stem_weight_family(asset: &Asset) -> Option<StemFamily> {
+    if asset.kind != AssetKind::Model || !asset.pick.is_empty() || asset.unzip_into.is_some() {
+        return None;
+    }
+    match (asset.id, asset.relative_path) {
+        ("deformer_s", "models/deformer/deformer-s-f32.gguf")
+        | ("deformer_m", "models/deformer/deformer-m-f32.gguf") => Some(StemFamily::Deformer),
+        ("bs_roformer_sw", "models/bs-roformer-sw/bs-roformer-sw-f16.gguf") => Some(StemFamily::BsRoformerSw),
+        _ => None,
+    }
+}
+
+pub(crate) struct StemWeights {
+    asset: &'static Asset,
+    family: StemFamily,
+}
+
+impl StemWeights {
+    pub(crate) fn from_id(id: &str) -> Result<Self> {
+        Self::from_asset(id, crate::components::asset(id)?)
+    }
+
+    fn from_asset(id: &str, asset: &'static Asset) -> Result<Self> {
+        let family = stem_weight_family(asset)
+            .filter(|_| id == asset.id)
+            .with_context(|| format!("Incompatible stem model {id}"))?;
+        let pin = crate::components::asset_pin(asset.url)
+            .with_context(|| format!("Missing stem model pin for {id}"))?;
+        if asset.bytes == 0 || asset.bytes != pin.bytes || pin.sha256.len() != 64
+            || !pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("Invalid stem model pin for {id}");
+        }
+        Ok(Self { asset, family })
+    }
+
+    pub(crate) fn asset(&self) -> &'static Asset {
+        self.asset
+    }
+
+    pub(crate) fn installed(&self, separator: &Separator) -> bool {
+        separator.downloader().is_installed(self.asset)
+    }
+
+    pub(crate) fn separate(
+        &self,
+        separator: &Separator,
+        acpp: &crate::acpp::Acpp,
+        audio: &[f32],
+        overlap_seconds: f32,
+        num_overlap: u32,
+        build: acpp_server::asset::Build,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Separated> {
+        if stop() {
+            bail!("stopped");
+        }
+        match self.family {
+            StemFamily::Deformer if !(0.0..=3.9).contains(&overlap_seconds) => {
+                bail!("DeFormer overlap must be between 0 and 3.9 seconds");
+            }
+            StemFamily::BsRoformerSw if !matches!(num_overlap, 1 | 2 | 4 | 8) => {
+                bail!("BS-RoFormer-SW num_overlap must be 1, 2, 4 or 8");
+            }
+            _ => {}
+        }
+        if !self.installed(separator) {
+            bail!("Install the verified stem model {}", self.asset.id);
+        }
+        let model = separator.downloader().path_of(self.asset);
+        match self.family {
+            StemFamily::Deformer => separate_deformer(acpp, &model, self.asset.id, audio, overlap_seconds, build, stop),
+            StemFamily::BsRoformerSw => separate_bs_roformer_sw(acpp, &model, audio, num_overlap, build, stop),
+        }
+    }
+}
+
+fn deformer_task(
+    model: &Path, variant: &str, mix: &Path, overlap_seconds: f32,
+) -> Result<(acpp_server::ModelEntry, serde_json::Value)> {
+    if !matches!(variant, "deformer_s" | "deformer_m") {
+        bail!("unknown DeFormer variant: {variant}");
+    }
+    if !(0.0..=3.9).contains(&overlap_seconds) {
+        bail!("DeFormer overlap must be between 0 and 3.9 seconds");
+    }
+    let mut session_options = serde_json::Map::new();
+    session_options.insert("weight_type".into(), "f32".into());
+    let entry = acpp_server::ModelEntry {
+        id: variant.into(),
+        family: "deformer".into(),
+        path: model.to_owned(),
+        task: "sep".into(),
+        mode: acpp_server::Mode::Offline,
+        load_options: serde_json::Map::new(),
+        session_options,
+        default_request_options: serde_json::Map::new(),
+        busy_timeout_ms: None,
+        output_rate: None,
+    };
+    let request = serde_json::json!({
+        "audio": mix,
+        "options": { "audio_chunk_overlap_sec": overlap_seconds },
+    });
+    Ok((entry, request))
+}
+
+fn deformer_stems(outputs: Vec<acpp_server::TaskAudio>, expected_samples: usize) -> Result<Vec<Stem>> {
+    named_stems("DeFormer", DEFORMER_STEMS, outputs, expected_samples)
+}
+
+fn named_stems<const N: usize>(
+    engine: &str,
+    names: [&'static str; N],
+    outputs: Vec<acpp_server::TaskAudio>,
+    expected_samples: usize,
+) -> Result<Vec<Stem>> {
+    if expected_samples == 0 || expected_samples % CHANNELS != 0 {
+        bail!("{engine} requires complete stereo frames");
+    }
+    let mut ordered: [Option<Stem>; N] = std::array::from_fn(|_| None);
+    for output in outputs {
+        let id = output.id.as_deref().with_context(|| format!("{engine} returned an unnamed stem"))?;
+        let index = names.iter().position(|&name| name == id)
+            .with_context(|| format!("{engine} returned unknown stem {id}"))?;
+        if ordered[index].is_some() {
+            bail!("{engine} returned duplicate stem {id}");
+        }
+        if output.sample_rate != SAMPLE_RATE || usize::from(output.channels) != CHANNELS {
+            bail!("{engine} returned {id} at {} Hz in {} channels, not {SAMPLE_RATE} Hz stereo", output.sample_rate, output.channels);
+        }
+        if output.samples.len() != expected_samples {
+            bail!("{engine} returned {} samples for {id}, expected {expected_samples}", output.samples.len());
+        }
+        if !output.samples.iter().all(|sample| sample.is_finite()) {
+            bail!("{engine} returned non-finite samples for {id}");
+        }
+        ordered[index] = Some(Stem { name: names[index], samples: output.samples });
+    }
+    ordered.into_iter().zip(names)
+        .map(|(stem, name)| stem.with_context(|| format!("{engine} returned no {name}")))
+        .collect()
+}
+
+/// Separate interleaved 44.1 kHz stereo into all twelve DeFormer stems.
+pub(super) fn separate_deformer(
+    acpp: &crate::acpp::Acpp,
+    model: &Path,
+    variant: &str,
+    audio: &[f32],
+    overlap_seconds: f32,
+    build: acpp_server::asset::Build,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Separated> {
+    if stop() {
+        bail!("stopped");
+    }
+    if audio.is_empty() || audio.len() % CHANNELS != 0 || !audio.iter().all(|sample| sample.is_finite()) {
+        bail!("DeFormer requires nonempty, finite interleaved stereo audio");
+    }
+    let work = tempfile::tempdir()?;
+    let mix = work.path().join("mix.wav");
+    let (entry, request) = deformer_task(model, variant, &mix, overlap_seconds)?;
+    write_wav_stereo(&mix, audio)?;
+    let result = crate::acpp::run(acpp, build, entry, request, stop)?;
+    let outputs = acpp_server::task_audio(&result)
+        .map_err(|error| anyhow::anyhow!("DeFormer: {}", crate::acpp::describe(&error)))?;
+    let stems = deformer_stems(outputs, audio.len())?;
+    if stop() {
+        bail!("stopped");
+    }
+    Ok(Separated { stems, used_gpu: crate::acpp::on_card(build) })
+}
+
+pub(super) const SW_STEMS: [&str; 6] = ["bass", "drums", "other", "vocals", "guitar", "piano"];
+
+fn sw_task(
+    model: &Path, mix: &Path, num_overlap: u32,
+) -> Result<(acpp_server::ModelEntry, serde_json::Value)> {
+    if !matches!(num_overlap, 1 | 2 | 4 | 8) {
+        bail!("BS-RoFormer-SW num_overlap must be 1, 2, 4 or 8");
+    }
+    let mut session_options = serde_json::Map::new();
+    session_options.insert("num_overlap".into(), num_overlap.to_string().into());
+    let entry = acpp_server::ModelEntry {
+        id: "bs_roformer_sw".into(),
+        family: "bs_roformer".into(),
+        path: model.to_owned(),
+        task: "sep".into(),
+        mode: acpp_server::Mode::Offline,
+        load_options: serde_json::Map::new(),
+        session_options,
+        default_request_options: serde_json::Map::new(),
+        busy_timeout_ms: None,
+        output_rate: None,
+    };
+    Ok((entry, serde_json::json!({ "audio": mix })))
+}
+
+fn run_if_sw_session_matches(
+    models: &[acpp_server::ModelEntry],
+    requested: &acpp_server::ModelEntry,
+    run: impl FnOnce() -> Result<serde_json::Value>,
+) -> Result<Option<serde_json::Value>> {
+    if !models.iter().any(|model| model.id == requested.id
+        && model.path == requested.path && model.session_options == requested.session_options)
+    {
+        return Ok(None);
+    }
+    run().map(Some)
+}
+
+fn wait_for_sw_session(
+    stop: &(dyn Fn() -> bool + Sync),
+    mut attempt: impl FnMut() -> Result<Option<serde_json::Value>>,
+) -> Result<serde_json::Value> {
+    loop {
+        if stop() {
+            bail!("stopped");
+        }
+        // Only a released, mismatched claim can be retried, never a submitted task.
+        if let Some(reply) = attempt()? {
+            return Ok(reply);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Separate interleaved 44.1 kHz stereo into the six BS-RoFormer-SW stems.
+pub(super) fn separate_bs_roformer_sw(
+    acpp: &crate::acpp::Acpp,
+    model: &Path,
+    audio: &[f32],
+    num_overlap: u32,
+    build: acpp_server::asset::Build,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Separated> {
+    if stop() {
+        bail!("stopped");
+    }
+    if audio.is_empty() || audio.len() % CHANNELS != 0 || !audio.iter().all(|sample| sample.is_finite()) {
+        bail!("BS-RoFormer-SW requires nonempty, finite interleaved stereo audio");
+    }
+    let work = tempfile::tempdir()?;
+    let mix = work.path().join("mix.wav");
+    let (entry, request) = sw_task(model, &mix, num_overlap)?;
+    write_wav_stereo(&mix, audio)?;
+    let result = wait_for_sw_session(stop, || {
+        acpp.with_server(build, entry.clone(), stop, |server| {
+            run_if_sw_session_matches(&server.config().models, &entry, || {
+                if stop() {
+                    bail!("stopped");
+                }
+                crate::acpp::run_claimed(server, &entry.id, request.clone(), stop)
+            })
+        })
+    })?;
+    let outputs = acpp_server::task_audio(&result)
+        .map_err(|error| anyhow::anyhow!("BS-RoFormer-SW: {}", crate::acpp::describe(&error)))?;
+    let stems = named_stems("BS-RoFormer-SW", SW_STEMS, outputs, audio.len())?;
+    if stop() {
+        bail!("stopped");
+    }
+    Ok(Separated { stems, used_gpu: crate::acpp::on_card(build) })
+}
+
 /// Writes interleaved stereo samples as a 16-bit WAV, which every player and
 /// every editor reads without being asked twice.
 pub fn write_wav_stereo(path: &Path, samples: &[f32]) -> Result<()> {
@@ -345,6 +702,597 @@ pub fn write_wav_stereo(path: &Path, samples: &[f32]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::ModelSets;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    const STEM_FILES: [(&str, &str); 3] = [
+        ("deformer_s", "models/deformer/deformer-s-f32.gguf"),
+        ("deformer_m", "models/deformer/deformer-m-f32.gguf"),
+        ("bs_roformer_sw", "models/bs-roformer-sw/bs-roformer-sw-f16.gguf"),
+    ];
+
+    fn stem_catalogue(entries: &[(&str, &str)]) -> ModelSets {
+        let mut files = json!({});
+        for &(id, path) in entries {
+            let sha: String = Sha256::digest(id.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+            files[id] = json!({
+                "label": id, "kind": "model", "path": path,
+                "url": format!("https://example.invalid/{id}.gguf"),
+                "bytes": id.len(), "sha256": sha,
+            });
+        }
+        ModelSets::fixture("hotstep", json!({"files": files, "sets": {"hotstep": []}}))
+    }
+
+    #[test]
+    fn stem_route_settings_and_install_follow_the_named_engine() -> Result<()> {
+        use crate::lyrics_sync::OnnxFlavour::Cpu;
+        let mut saved: SeparationConfig = serde_json::from_value(json!({"engine":"htdemucs"}))?;
+        assert_eq!((saved.overlap_seconds, saved.num_overlap), (2.0, 2));
+        saved.runtime = Cpu;
+        for (id, label, stems) in [
+            ("deformer_s", "DeFormer S", &DEFORMER_STEMS[..]),
+            ("bs_roformer_sw", "BS-RoFormer-SW", &SW_STEMS[..]),
+            ("deformer_m", "DeFormer M", &DEFORMER_STEMS[..]),
+            ("roformer", "Mel-Band RoFormer", &ROFORMER_STEMS[..]),
+            ("htdemucs", "HT-Demucs", &STEMS[..]),
+        ] {
+            let request: crate::SeparateTrackRequest = serde_json::from_value(json!({"engine": id}))?;
+            let engine = request.engine.unwrap();
+            assert_eq!(engine.profile(), (id, label, stems));
+            assert_eq!(crate::separation_install_choice(id, &saved), Some((engine, Cpu)));
+            assert_eq!(crate::removal_engine(Some(id))?, engine);
+            let mut update = json!({"engine": id, "stems": ["unknown", "vocals", "vocals"]});
+            if id == "deformer_s" {
+                update["overlap_seconds"] = json!(0);
+                update["num_overlap"] = json!(8);
+            }
+            saved = serde_json::from_value::<crate::SeparationSettingsRequest>(update)?.apply(saved)?;
+            assert_eq!(saved.stems, ["vocals"]);
+            assert_eq!((saved.overlap_seconds, saved.num_overlap), (0.0, 8));
+            assert_eq!(crate::separation_install_choice("selected", &saved), Some((engine, Cpu)));
+            assert_eq!(serde_json::to_value(&saved)?["engine"], id);
+            saved = serde_json::from_value(serde_json::to_value(&saved)?)?;
+            saved.stems = vec!["invalid".into()];
+            saved.normalize()?;
+            assert_eq!(saved.stems, stems);
+        }
+        assert_eq!(crate::removal_engine(None)?, Engine::Htdemucs);
+        for id in ["", "other", "selected", "auto", "deformer_l", "bs_roformer"] {
+            assert!(crate::removal_engine(Some(id)).is_err());
+        }
+        for seconds in [-0.01, 3.91, f32::NAN, f32::INFINITY] {
+            saved.overlap_seconds = seconds;
+            assert!(saved.normalize().is_err());
+        }
+        saved.overlap_seconds = 3.9;
+        for count in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+            saved.num_overlap = count;
+            assert_eq!(saved.normalize().is_ok(), matches!(count, 1 | 2 | 4 | 8));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stem_route_named_install_reports_and_cancels_only_its_target() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let separator = Separator::new(root.path());
+        let installer = &separator.install;
+        let sets = stem_catalogue(&STEM_FILES);
+        for (id, _) in STEM_FILES {
+            let (engine, _) = crate::separation_install_choice(id, &SeparationConfig::default()).unwrap();
+            let asset = StemWeights::from_asset(id, sets.asset(id)?)?.asset();
+            let mut slot = installer.state.lock().await;
+            let stop = installer.start(&mut slot, engine, separator.downloader(), &[asset], None).await;
+            let attempt = slot.attempt.as_mut().unwrap();
+            let completion = attempt.completion.subscribe();
+            let pending = installer.pending(asset.id, asset.bytes);
+            let report = attempt.report(pending, installer.scope, installer.target_key);
+            assert_eq!(report["engine"], id);
+            assert_eq!(report["asset_id"], id);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let outcome = installer.weights(separator.downloader(), &[asset], &stop).await;
+            assert_eq!(outcome.as_ref().unwrap_err().to_string(), "cancelled");
+            attempt.complete(installer.pending(asset.id, asset.bytes), &outcome);
+            drop(slot);
+            assert_eq!(crate::wait_for_tool_install(completion).await.unwrap_err().to_string(), "cancelled");
+            assert!(!separator.downloader().path_of(asset).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stem_route_partial_settings_merge_and_recover_from_catalogue_rollback() -> Result<()> {
+        let mut saved = SeparationConfig {
+            engine: Engine::DeformerM, stems: vec!["wind".into()], ..Default::default()
+        };
+        let update = |value| serde_json::from_value::<crate::SeparationSettingsRequest>(value);
+        saved = update(json!({"overlap_seconds": 0}))?.apply(saved)?;
+        saved = update(json!({"num_overlap": 8, "engine": "deformer_m"}))?.apply(saved)?;
+        assert_eq!(saved.stems, ["wind"]);
+        assert_eq!((saved.overlap_seconds, saved.num_overlap), (0.0, 8));
+        for invalid in [json!({"overlap_seconds": 4}), json!({"num_overlap": 3})] {
+            assert!(update(invalid)?.apply(saved.clone()).is_err());
+        }
+        let all = update(json!({"stems": []}))?.apply(saved.clone())?;
+        assert_eq!(all.stems, DEFORMER_STEMS);
+
+        let root = tempfile::tempdir()?;
+        let separator = Separator::new(root.path());
+        let legacy = stem_catalogue(&[("htdemucs-6s", "ht.gguf")]);
+        let engines = crate::separation_engines(&separator,
+            std::iter::once((Engine::Htdemucs, legacy.asset("htdemucs-6s")?)), true, true);
+        let missing = legacy.asset("deformer_m").err().unwrap();
+        let status = crate::unavailable_separator(&saved, engines, missing);
+        assert_eq!(status["model"], json!({
+            "id":"deformer_m", "label":"DeFormer M", "bytes":0, "installed":false, "note":""
+        }));
+        assert_eq!(status["settings"]["engine"], "deformer_m");
+        assert_eq!(status["assets"], json!([]));
+        assert_eq!(status["set"]["files"], 0);
+        assert_eq!(status["ready"], false);
+        assert_eq!(status["card_runtime_installed"], false);
+        assert_eq!(status["runtime_installed"], false);
+        assert!(!status["error"].as_str().unwrap().is_empty());
+        assert!(status["engines"].get("deformer_m").is_none());
+        assert!(status["engines"].get("htdemucs").is_some());
+        let changed = update(json!({"engine":"htdemucs"}))?.apply(saved)?;
+        assert_eq!(changed.engine.asset()?.id, "htdemucs-6s");
+        assert_eq!(changed.stems, STEMS);
+        assert_eq!((changed.overlap_seconds, changed.num_overlap), (0.0, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn stem_route_training_pack_tracks_selected_model_and_runtime() -> Result<()> {
+        let sets = stem_catalogue(&STEM_FILES);
+        for (id, _) in STEM_FILES {
+            let engine = Engine::from_id(id).unwrap();
+            let asset = StemWeights::from_asset(id, sets.asset(id)?)?.asset();
+            for ready in [true, false] {
+                let (row, installed) = crate::training_separator_file(engine, Some(asset), ready);
+                assert_eq!(row, json!({
+                    "id":"vocal-separator", "label":asset.label, "bytes":asset.bytes, "installed":ready
+                }));
+                assert_eq!(installed, ready);
+            }
+            let (missing, installed) = crate::training_separator_file(engine, None, true);
+            assert!(!installed);
+            assert_eq!(missing["installed"], false);
+            assert_eq!(missing["label"], engine.profile().1);
+            assert_eq!(missing["bytes"], 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stem_route_ready_before_wait_and_foreign_failure_are_independent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let separator = Separator::new(root.path());
+        let installer = &separator.install;
+        let sets = stem_catalogue(&STEM_FILES);
+        let medium = sets.asset("deformer_m")?;
+        for cancelled in [false, true] {
+            let mut slot = installer.state.lock().await;
+            let stop = installer.start(&mut slot, Engine::DeformerM, separator.downloader(), &[medium], None).await;
+            drop(slot);
+
+            for initially_ready in [true, false] {
+                let ready = std::cell::Cell::new(initially_ready);
+                let request = crate::lock_separator_install(installer, Engine::DeformerS, || {
+                    std::future::ready(Ok(ready.replace(true)))
+                });
+                let mut request = std::pin::pin!(request);
+                assert!(matches!(futures_util::poll!(&mut request), std::task::Poll::Ready(Ok(None))));
+            }
+            let mut small = std::pin::pin!(crate::lock_separator_install(installer, Engine::DeformerS, || async { Ok(false) }));
+            let mut same = std::pin::pin!(crate::lock_separator_install(installer, Engine::DeformerM, || async { Ok(false) }));
+            assert!(futures_util::poll!(&mut small).is_pending());
+            assert!(futures_util::poll!(&mut same).is_pending());
+            let mut slot = installer.state.lock().await;
+            stop.store(cancelled, std::sync::atomic::Ordering::Relaxed);
+            slot.attempt.as_mut().unwrap().complete(installer.pending(medium.id, medium.bytes),
+                &Err(anyhow::anyhow!("unavailable")));
+            drop(slot);
+            assert_eq!(same.await.err().unwrap().to_string(), if cancelled { "cancelled" } else { "unavailable" });
+            assert!(small.await?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stem_route_inventory_and_removal_isolate_each_weight() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let separator = Separator::new(root.path());
+        let acpp = crate::acpp::Acpp::new(root.path());
+        let weights = separator.downloader();
+        let sets = stem_catalogue(&STEM_FILES);
+        let legacy = stem_catalogue(&[("htdemucs-6s", "ht.gguf"), ("roformer", "mel.gguf")]);
+        let mut models = vec![(Engine::Htdemucs, legacy.asset("htdemucs-6s")?), (Engine::Roformer, legacy.asset("roformer")?)];
+        let inventory = |models: &[(Engine, &'static Asset)], server, mel| {
+            crate::separation_engines(&separator, models.iter().copied(), server, mel)
+        };
+        let old = inventory(&models, true, true);
+        assert_eq!(old.as_object().unwrap().len(), 2);
+        for (id, _) in STEM_FILES {
+            assert!(old.get(id).is_none());
+            let engine = Engine::from_id(id).unwrap();
+            let asset = StemWeights::from_asset(id, sets.asset(id)?)?.asset();
+            models.push((engine, asset));
+            let config = SeparationConfig { engine, ..Default::default() };
+            let error = config.separate_acpp(&separator, &acpp, &[0.0; 2], acpp_server::asset::Build::Cpu, &|| true)
+                .err().unwrap();
+            assert_eq!(error.to_string(), "stopped");
+        }
+        for &(engine, asset) in &models {
+            let id = engine.profile().0;
+            let path = weights.path_of(asset);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, asset.id.as_bytes())?;
+            assert_eq!(inventory(&models, true, true)[id]["stems"], json!(engine.profile().2));
+        }
+        let cpu = inventory(&models, true, false);
+        let mel = inventory(&models, false, true);
+        assert_eq!(cpu["htdemucs"]["ready"], true);
+        assert_eq!(cpu["roformer"]["ready"], false);
+        assert_eq!(mel["roformer"]["ready"], true);
+        assert_eq!(mel["htdemucs"]["ready"], false);
+        for (id, _) in STEM_FILES {
+            assert_eq!(cpu[id]["ready"], true);
+            assert_eq!(mel[id]["ready"], false);
+        }
+        let target = crate::removal_engine(Some("deformer_m"))?;
+        let asset = models.iter().find(|(engine, _)| *engine == target).unwrap().1;
+        weights.remove(asset)?;
+        let after = inventory(&models, true, true);
+        assert_eq!(after["deformer_m"]["ready"], false);
+        assert_eq!(after["deformer_s"]["ready"], true);
+        for (engine, asset) in models {
+            if engine != target {
+                assert_eq!(fs::read(weights.path_of(asset))?, asset.id.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stem_weight_checks_selected_bytes_and_dispatches_only_its_overlap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let separator = Separator::new(root.path());
+        let acpp = crate::acpp::Acpp::new(root.path());
+        let sets = stem_catalogue(&STEM_FILES);
+        for (id, relative) in STEM_FILES {
+            let asset = sets.asset(id)?;
+            let weights = StemWeights::from_asset(id, asset)?;
+            assert!(std::ptr::eq(weights.asset(), asset));
+            let path = separator.downloader().path_of(weights.asset());
+            assert_eq!(path, root.path().join("separation").join(relative));
+            let run = |audio: &[f32], seconds, count, stopped: bool| {
+                weights.separate(&separator, &acpp, audio, seconds, count,
+                    acpp_server::asset::Build::Cpu, &|| stopped).err().unwrap().to_string()
+            };
+            let audio = &[0.0, 0.0];
+            assert_eq!(run(audio, f32::NAN, 3, true), "stopped");
+            assert!(run(audio, f32::NAN, 3, false).contains("overlap"));
+            let (seconds, count, engine) = if id == "bs_roformer_sw" {
+                (f32::NAN, 4, "BS-RoFormer-SW")
+            } else {
+                (2.0, 3, "DeFormer")
+            };
+            assert!(run(audio, seconds, count, false).contains(id));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, id.as_bytes())?;
+            assert!(weights.installed(&separator));
+            assert!(run(&[], seconds, count, false).contains(engine));
+
+            let modified = fs::metadata(&path)?.modified()?;
+            let corrupt = match id {
+                "deformer_s" => "deformer_m",
+                "deformer_m" => "deformer_s",
+                _ => "bs_roformer_xx",
+            };
+            assert_eq!(id.len(), corrupt.len());
+            fs::write(&path, corrupt.as_bytes())?;
+            fs::File::options().write(true).open(&path)?
+                .set_modified(modified + std::time::Duration::from_secs(5))?;
+            assert!(!weights.installed(&separator));
+            assert!(run(audio, seconds, count, false).contains(id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stem_weight_rejects_missing_foreign_or_incompatible_assets() -> Result<()> {
+        let old = stem_catalogue(&[("roformer", "models/bsroformer/voc_fv6-Q8_0.gguf")]);
+        for (id, _) in STEM_FILES {
+            assert!(old.asset(id).and_then(|asset| StemWeights::from_asset(id, asset)).is_err());
+        }
+        assert!(StemWeights::from_id("htdemucs-6s").is_err());
+        assert!(StemWeights::from_id("deformer_unknown").is_err());
+        let sets = stem_catalogue(&STEM_FILES);
+        let small = sets.asset("deformer_s")?;
+        let medium = sets.asset("deformer_m")?;
+        assert!(StemWeights::from_asset(small.id, medium).is_err());
+        assert!(StemWeights::from_asset(medium.id, small).is_err());
+        for invalid in [
+            Asset { id: "deformer_l", ..*small },
+            Asset { relative_path: medium.relative_path, ..*small },
+            Asset { kind: AssetKind::Runtime, ..*small },
+            Asset { pick: &["part"], ..*small },
+            Asset { unzip_into: Some("models"), ..*small },
+            Asset { bytes: 0, ..*small },
+            Asset { bytes: small.bytes + 1, ..*small },
+            Asset { url: "https://example.invalid/unpinned", ..*small },
+        ] {
+            assert!(StemWeights::from_asset(invalid.id, Box::leak(Box::new(invalid))).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stem_weight_does_not_change_presence_checks_for_neighbours() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let separator = Separator::new(root.path());
+        for (id, relative) in STEM_FILES {
+            for (other_id, other_path) in [
+                ("ordinary", relative),
+                (id, "models/deformer/neighbour.gguf"),
+                (id, "models/bs-roformer-sw/neighbour.gguf"),
+            ] {
+                let asset = stem_catalogue(&[(other_id, other_path)]).asset(other_id)?;
+                let path = separator.downloader().path_of(asset);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, b"x")?;
+                assert!(separator.downloader().is_installed(asset));
+                assert!(StemWeights::from_asset(other_id, asset).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stem_inventory_preserves_first_occurrence_across_families() {
+        assert_eq!(known_stems(), &[
+            "drums", "bass", "other", "vocals", "guitar", "piano", "instrumental",
+            "ac_guitar", "e_guitar", "wind", "pitched_perc", "keys", "sitar", "sfx", "strings",
+        ]);
+    }
+
+    #[test]
+    fn deformer_serializes_both_offline_models_and_preserves_overlap() {
+        for variant in ["deformer_s", "deformer_m"] {
+            let model = PathBuf::from(format!("{variant}.gguf"));
+            for overlap in [2.0_f32, 0.0, 3.9] {
+                let (entry, request) = deformer_task(&model, variant, Path::new("mix.wav"), overlap).unwrap();
+                assert_eq!(entry.output_rate, None);
+                assert_eq!(serde_json::to_value(entry).unwrap(), serde_json::json!({
+                    "id": variant, "family": "deformer", "path": model,
+                    "task": "sep", "mode": "offline", "session_options": {"weight_type": "f32"}
+                }));
+                assert_eq!(request, serde_json::json!({
+                    "audio": "mix.wav", "options": {"audio_chunk_overlap_sec": overlap}
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn deformer_rejects_invalid_variants_and_overlap() {
+        let model = Path::new("model.gguf");
+        let mix = Path::new("mix.wav");
+        for variant in ["", "deformer", "Deformer_s", "deformer_m ", "deformer_l"] {
+            assert!(deformer_task(model, variant, mix, 2.0).is_err());
+        }
+        for overlap in [-0.1, 3.91, 4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(deformer_task(model, "deformer_s", mix, overlap).is_err());
+        }
+    }
+
+    #[test]
+    fn deformer_rejects_invalid_audio_and_cancellation_before_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let acpp = crate::acpp::Acpp::new(root.path());
+        let run = |audio: &[f32], stopped: bool| {
+            separate_deformer(&acpp, Path::new("model.gguf"), "deformer_s", audio, 2.0,
+                acpp_server::asset::Build::Cpu, &|| stopped).err().unwrap().to_string()
+        };
+        for audio in [&[][..], &[0.0], &[0.0, 0.0, 0.0], &[f32::NAN, 0.0], &[0.0, f32::INFINITY]] {
+            assert!(run(audio, false).contains("interleaved stereo"));
+        }
+        assert_eq!(run(&[0.0, 0.0], true), "stopped");
+    }
+
+    fn deformer_outputs() -> Vec<acpp_server::TaskAudio> {
+        DEFORMER_STEMS.into_iter().enumerate().map(|(index, name)| acpp_server::TaskAudio {
+            id: Some(name.into()),
+            samples: vec![index as f32, 0.0, 0.5, -0.5],
+            sample_rate: 44_100,
+            channels: 2,
+        }).collect()
+    }
+
+    #[test]
+    fn deformer_orders_all_twelve_stems_without_copying_samples() {
+        let mut outputs = deformer_outputs();
+        let buffers: Vec<_> = outputs.iter().map(|output| output.samples.as_ptr()).collect();
+        outputs.reverse();
+        let stems = deformer_stems(outputs, 4).unwrap();
+        assert_eq!(stems.iter().map(|stem| stem.name).collect::<Vec<_>>(), [
+            "drums", "bass", "vocals", "piano", "ac_guitar", "e_guitar",
+            "wind", "pitched_perc", "keys", "sitar", "sfx", "strings",
+        ]);
+        for (index, stem) in stems.iter().enumerate() {
+            assert_eq!(stem.samples[0], index as f32);
+            assert_eq!(stem.samples.as_ptr(), buffers[index]);
+        }
+    }
+
+    #[test]
+    fn deformer_rejects_missing_extra_or_misnamed_stems() {
+        let mut missing = deformer_outputs();
+        missing.pop();
+        assert!(deformer_stems(missing, 4).is_err());
+        let mut extra = deformer_outputs();
+        extra.push(extra[0].clone());
+        assert!(deformer_stems(extra, 4).is_err());
+        for id in [None, Some(""), Some("other"), Some("drums")] {
+            let mut outputs = deformer_outputs();
+            outputs[11].id = id.map(String::from);
+            assert!(deformer_stems(outputs, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn deformer_rejects_a_single_malformed_stem() {
+        let reject = |change: fn(&mut acpp_server::TaskAudio)| {
+            let mut outputs = deformer_outputs();
+            change(&mut outputs[11]);
+            assert!(deformer_stems(outputs, 4).is_err());
+        };
+        reject(|stem| stem.sample_rate = 48_000);
+        reject(|stem| stem.channels = 1);
+        reject(|stem| stem.samples.truncate(2));
+        reject(|stem| stem.samples.extend([0.0, 0.0]));
+        reject(|stem| stem.samples[3] = f32::NAN);
+        reject(|stem| stem.samples[3] = f32::INFINITY);
+    }
+
+    #[test]
+    fn sw_serializes_overlap_as_a_session_string_and_only_audio_in_the_request() {
+        let model = Path::new("Мои модели/BS Roformer SW.gguf");
+        let mix = Path::new("Временные файлы/мой микс.wav");
+        for overlap in [1, 2, 4, 8] {
+            let (entry, request) = sw_task(model, mix, overlap).unwrap();
+            assert_eq!(entry.output_rate, None);
+            assert_eq!(serde_json::to_value(entry).unwrap(), serde_json::json!({
+                "id": "bs_roformer_sw", "family": "bs_roformer", "path": model,
+                "task": "sep", "mode": "offline", "session_options": {"num_overlap": overlap.to_string()}
+            }));
+            assert_eq!(request, serde_json::json!({ "audio": mix }));
+        }
+    }
+
+    #[test]
+    fn sw_waits_for_the_requested_session_even_when_id_and_path_match() {
+        let model = Path::new("shared.gguf");
+        let mix = Path::new("mix.wav");
+        let (busy, _) = sw_task(model, mix, 2).unwrap();
+        let (requested, _) = sw_task(model, mix, 8).unwrap();
+        assert_eq!(busy.id, requested.id);
+        assert_eq!(busy.path, requested.path);
+        let waiting = run_if_sw_session_matches(&[busy], &requested, || {
+            panic!("must not submit an overlap 8 request to the overlap 2 session")
+        }).unwrap();
+        assert!(waiting.is_none());
+
+        let (ready, _) = sw_task(model, mix, 8).unwrap();
+        let reply = run_if_sw_session_matches(&[ready], &requested, || Ok(serde_json::json!("done"))).unwrap();
+        assert_eq!(reply, Some(serde_json::json!("done")));
+        let error = run_if_sw_session_matches(std::slice::from_ref(&requested), &requested, || {
+            bail!("stopped")
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "stopped");
+    }
+
+    #[test]
+    fn sw_claim_submits_once_to_the_matching_profile_and_preserves_errors() {
+        let model = Path::new("shared.gguf");
+        let mix = Path::new("mix.wav");
+        let (busy, _) = sw_task(model, mix, 2).unwrap();
+        let (requested, _) = sw_task(model, mix, 8).unwrap();
+        for failure in [None, Some("server exited during request"), Some("stopped")] {
+            let mut profiles = [&busy, &requested].into_iter();
+            let mut submissions = Vec::new();
+            let result = wait_for_sw_session(&|| false, || {
+                let profile = profiles.next().expect("unexpected repeated claim");
+                run_if_sw_session_matches(std::slice::from_ref(profile), &requested, || {
+                    submissions.push(profile.session_options["num_overlap"].clone());
+                    if let Some(message) = failure {
+                        bail!("{message}");
+                    }
+                    Ok(serde_json::json!("done"))
+                })
+            });
+            assert_eq!(submissions, [serde_json::json!("8")]);
+            match failure {
+                Some(message) => assert_eq!(result.unwrap_err().to_string(), message),
+                None => assert_eq!(result.unwrap(), serde_json::json!("done")),
+            }
+        }
+    }
+
+    #[test]
+    fn sw_rejects_invalid_audio_overlap_and_cancellation_before_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let acpp = crate::acpp::Acpp::new(root.path());
+        let run = |audio: &[f32], overlap, stopped: bool| {
+            separate_bs_roformer_sw(&acpp, Path::new("model.gguf"), audio, overlap,
+                acpp_server::asset::Build::Cpu, &|| stopped).err().unwrap().to_string()
+        };
+        for audio in [&[][..], &[0.0], &[0.0, 0.0, 0.0], &[f32::NAN, 0.0], &[0.0, f32::INFINITY]] {
+            assert!(run(audio, 2, false).contains("interleaved stereo"));
+        }
+        for overlap in [0, 3, 5, 6, 7, 9, 16, u32::MAX] {
+            assert!(run(&[0.0, 0.0], overlap, false).contains("num_overlap"));
+        }
+        assert_eq!(run(&[0.0, 0.0], 2, true), "stopped");
+    }
+
+    fn sw_outputs() -> Vec<acpp_server::TaskAudio> {
+        SW_STEMS.into_iter().enumerate().map(|(index, name)| acpp_server::TaskAudio {
+            id: Some(name.into()),
+            samples: vec![index as f32, 0.0, 0.5, -0.5],
+            sample_rate: 44_100,
+            channels: 2,
+        }).collect()
+    }
+
+    #[test]
+    fn sw_orders_all_six_stems_without_copying_samples() {
+        let mut outputs = sw_outputs();
+        let buffers: Vec<_> = outputs.iter().map(|output| output.samples.as_ptr()).collect();
+        outputs.reverse();
+        let stems = named_stems("BS-RoFormer-SW", SW_STEMS, outputs, 4).unwrap();
+        assert_eq!(stems.iter().map(|stem| stem.name).collect::<Vec<_>>(),
+            ["bass", "drums", "other", "vocals", "guitar", "piano"]);
+        for (index, stem) in stems.iter().enumerate() {
+            assert_eq!(stem.samples, [index as f32, 0.0, 0.5, -0.5]);
+            assert_eq!(stem.samples.as_ptr(), buffers[index]);
+        }
+    }
+
+    #[test]
+    fn sw_rejects_missing_extra_or_misnamed_stems() {
+        let reject = |outputs| assert!(named_stems("BS-RoFormer-SW", SW_STEMS, outputs, 4).is_err());
+        let mut missing = sw_outputs();
+        missing.pop();
+        reject(missing);
+        let mut extra = sw_outputs();
+        extra.push(extra[0].clone());
+        reject(extra);
+        for id in [None, Some(""), Some("instrumental"), Some("strings"), Some("bass")] {
+            let mut outputs = sw_outputs();
+            outputs[5].id = id.map(String::from);
+            reject(outputs);
+        }
+    }
+
+    #[test]
+    fn sw_rejects_a_single_malformed_stem() {
+        let reject = |change: fn(&mut acpp_server::TaskAudio)| {
+            let mut outputs = sw_outputs();
+            change(&mut outputs[5]);
+            assert!(named_stems("BS-RoFormer-SW", SW_STEMS, outputs, 4).is_err());
+        };
+        reject(|stem| stem.sample_rate = 48_000);
+        reject(|stem| stem.channels = 1);
+        reject(|stem| stem.samples.truncate(2));
+        reject(|stem| stem.samples.extend([0.0, 0.0]));
+        reject(|stem| stem.samples[3] = f32::NAN);
+        reject(|stem| stem.samples[3] = f32::INFINITY);
+    }
 
     #[test]
     fn a_wav_carries_the_header_a_player_expects() {

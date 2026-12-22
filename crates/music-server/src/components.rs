@@ -188,6 +188,8 @@ pub(crate) struct AssetPin {
 // The leaked URL's allocation identifies the file even when its Asset is copied or the
 // catalogue is replaced. Equal URL text can name different files in different snapshots.
 static ASSET_PINS: LazyLock<Mutex<HashMap<(usize, usize), AssetPin>>> = LazyLock::new(Mutex::default);
+type ArchiveContents = &'static [(&'static str, &'static str)];
+static ASSET_CONTENTS: LazyLock<Mutex<HashMap<(usize, usize), ArchiveContents>>> = LazyLock::new(Mutex::default);
 
 pub(crate) fn register_pin(url: &'static str, pin: AssetPin) {
     ASSET_PINS.lock().expect("component asset pins").insert((url.as_ptr() as usize, url.len()), pin);
@@ -195,6 +197,10 @@ pub(crate) fn register_pin(url: &'static str, pin: AssetPin) {
 
 pub(crate) fn asset_pin(url: &str) -> Option<AssetPin> {
     ASSET_PINS.lock().expect("component asset pins").get(&(url.as_ptr() as usize, url.len())).copied()
+}
+
+pub(crate) fn asset_contents(url: &str) -> Option<ArchiveContents> {
+    ASSET_CONTENTS.lock().expect("component asset contents").get(&(url.as_ptr() as usize, url.len())).copied()
 }
 
 #[derive(Clone)]
@@ -275,6 +281,14 @@ impl Loaded {
             note: leak(&file.note),
         }));
         let pin = AssetPin { sha256: leak(&file.sha256.to_ascii_lowercase()), bytes: file.bytes };
+        if !file.contents.is_empty() {
+            let contents: Vec<_> = file.contents.iter()
+                .map(|(name, sha)| (leak(name), leak(&sha.to_ascii_lowercase())))
+                .collect();
+            let key = (asset.url.as_ptr() as usize, asset.url.len());
+            ASSET_CONTENTS.lock().expect("component asset contents")
+                .insert(key, Box::leak(contents.into_boxed_slice()));
+        }
         register_pin(asset.url, pin);
         assets.insert(id.to_owned(), asset);
         Ok(Some(asset))
@@ -1410,6 +1424,54 @@ mod tests {
     }
 
     #[test]
+    fn archive_contents_follow_the_asset_across_snapshots_and_shared_urls() -> Result<()> {
+        let mut source = complete_sample();
+        let load = |source: &serde_json::Value| -> Result<_> {
+            let catalogue = parse(&serde_json::to_vec(source)?)?;
+            assert!(catalogue.skipped.is_empty(), "{:?}", catalogue.skipped);
+            Ok(Loaded::new(catalogue, "test"))
+        };
+        source["files"]["known"]["contents"] = serde_json::json!({"tool": "A".repeat(64)});
+        let first = load(&source)?;
+        let original = first.asset("known")?.unwrap();
+        let copied = *original;
+        let members = asset_contents(original.url).unwrap();
+        assert!(std::ptr::eq(original, first.asset("known")?.unwrap()));
+        assert!(std::ptr::eq(members, asset_contents(copied.url).unwrap()));
+
+        source["sequence"] = 10.into();
+        source["files"]["known"]["sha256"] = "1".repeat(64).into();
+        source["files"]["known"]["bytes"] = 2.into();
+        source["files"]["known"]["contents"] = serde_json::json!({"tool": "B".repeat(64)});
+        source["files"]["empty"] = source["files"]["future"].clone();
+        source["files"]["future"]["contents"] = serde_json::json!({"library": "C".repeat(64)});
+        let second = load(&source)?;
+        let updated = second.asset("known")?.unwrap();
+        let sibling = second.asset("future")?.unwrap();
+        let empty = second.asset("empty")?.unwrap();
+        drop(first);
+        drop(second);
+
+        assert_eq!(copied.url, updated.url);
+        assert_eq!(updated.url, sibling.url);
+        assert_eq!(updated.url, empty.url);
+        for (asset, sha, bytes) in [(&copied, "0".repeat(64), 1), (updated, "1".repeat(64), 2)] {
+            let pin = asset_pin(asset.url).unwrap();
+            assert_eq!(pin.sha256, sha);
+            assert_eq!(pin.bytes, bytes);
+        }
+        assert!(std::ptr::eq(members, asset_contents(copied.url).unwrap()));
+        assert_eq!(members, &[("tool", "a".repeat(64).as_str())]);
+        assert_eq!(asset_contents(updated.url).unwrap(), &[("tool", "b".repeat(64).as_str())]);
+        assert_eq!(asset_contents(sibling.url).unwrap(), &[("library", "c".repeat(64).as_str())]);
+        assert!(asset_contents(empty.url).is_none());
+        let text_copy = copied.url.to_owned();
+        assert!(asset_pin(&text_copy).is_none());
+        assert!(asset_contents(&text_copy).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn community_snapshot_keeps_the_original_download_and_rejects_duplicate_paths() -> Result<()> {
         let mut raw: serde_json::Value = serde_json::from_slice(BUILT_IN)?;
         raw["community_models"] = serde_json::from_str(include_str!("../../../config/community-models.json"))?;
@@ -1528,6 +1590,7 @@ mod tests {
         }
         assert!(store.hotstep_set_files("hotstep-flash-q8_0")?.len() >= 3);
         let native = store.model_sets("acemusic-cpp")?;
+        let preset_name = if next >= 24 { "acemusic.cpp" } else { "Serveurperso" };
         for variant in ["Q8_0", "BF16", "Q6_K", "Q5_K_M"] {
             let id = format!("acemusic-flash-{}", variant.to_ascii_lowercase());
             let set = native.sets()?.iter().find(|set| set.id == id).context("missing Serveurperso set")?;
@@ -1535,7 +1598,7 @@ mod tests {
             assert_eq!(recipe["variant"], variant);
             assert_eq!(recipe["recommended"], variant == "Q8_0");
             assert_eq!(recipe["default_for_family"], variant == "Q8_0");
-            assert_eq!(recipe["presets"][0]["label"]["ru"], format!("Serveurperso · {variant}"));
+            assert_eq!(recipe["presets"][0]["label"]["ru"], format!("{preset_name} · {variant}"));
             assert_eq!(set.roles.len(), 3);
             for (role, q) in [("lm", variant), ("dit", variant), ("decoder", "F32")] {
                 let file = native.role_file(set, role)?;
@@ -1546,15 +1609,124 @@ mod tests {
         }
         assert!(matches!(store.publish(&old, &old_sig, verify(&old, &old_sig)?, directory).await?,
             Publication::Stale { accepted } if accepted == next));
+        let (cached, _) = read_snapshot(&dir.path().join(SNAPSHOT))?.context("missing or invalid candidate snapshot")?;
+        assert_eq!(cached.sequence, next);
         let restarted = CatalogueStore::new();
         restarted.load_cached(dir.path(), &dir.path().join("retired"))?;
-        assert_eq!(restarted.current().catalogue.sequence, next);
-        assert_eq!(restarted.current().source, "downloaded");
-        assert!(restarted.current().adapter_index().is_some());
-        assert!(restarted.current().community_models().is_some());
+        let active = restarted.current();
+        let embedded = built_in();
+        if next < embedded.catalogue.sequence {
+            assert!(Arc::ptr_eq(&active, &embedded));
+            assert_eq!(active.source, "built-in");
+        } else {
+            assert_eq!(active.catalogue.sequence, next);
+            assert_eq!(active.source, "downloaded");
+        }
+        assert!(active.adapter_index().is_some());
+        assert!(active.community_models().is_some());
         let (backup, _) = read_snapshot(&dir.path().join(PREVIOUS_SNAPSHOT))?.unwrap();
         assert_eq!(backup.sequence, original.catalogue.sequence);
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YUE_FLASH_CATALOGUES with previous and candidate signed pairs"]
+    async fn signed_component_generation_roundtrip() -> Result<()> {
+        let root = PathBuf::from(std::env::var_os("YUE_FLASH_CATALOGUES").context("YUE_FLASH_CATALOGUES")?);
+        let read = |name: &str| -> Result<_> {
+            let path = root.join(name);
+            let json = std::fs::read(path.join(FILE))?;
+            let signature = std::fs::read(path.join(SIGNATURE))?;
+            let catalogue = verify(&json, &signature).with_context(|| format!("verify {name}"))?;
+            ensure!(catalogue.skipped.is_empty(), "{name}: {:?}", catalogue.skipped);
+            Ok((json, signature, catalogue))
+        };
+        let (old, old_sig, previous) = read("previous")?;
+        let (new, new_sig, candidate) = read("candidate")?;
+        let first = previous.sequence;
+        let next = candidate.sequence;
+        ensure!(next > first, "expected a newer candidate: {first} -> {next}");
+        let before = serde_json::to_value(&previous)?;
+        let after = serde_json::to_value(&candidate)?;
+        let sections = ["files", "sets", "engines", "voices", "adapter_catalog", "community_models", "training_schemas"];
+        let changed: Vec<_> = sections.into_iter().filter(|&key| before[key] != after[key]).collect();
+        println!("components {first} -> {next}: {} changed sections: {}", changed.len(), changed.join(", "));
+        ensure!(!changed.is_empty(), "no component data changed");
+
+        let dir = tempfile::tempdir()?;
+        let directory = || Ok(dir.path().to_owned());
+        let snapshot = dir.path().join(SNAPSHOT);
+        stage_snapshot(dir.path(), &old, &old_sig)?.persist(&snapshot)?;
+        let retired = dir.path().join("retired");
+        let store = CatalogueStore::new();
+        let embedded = built_in();
+        if first < embedded.catalogue.sequence {
+            let startup = CatalogueStore::new();
+            startup.load_cached(dir.path(), &retired)?;
+            assert!(Arc::ptr_eq(&startup.current(), &embedded));
+            println!("built-in {} rejected cache {first}; simulating a running studio at {first}",
+                embedded.catalogue.sequence);
+            // Only the update scenario starts at the signed release's floor.
+            // Both cold starts use the actual binary's embedded catalogue.
+            *store.current.write().unwrap() = Some(Loaded::new(previous, "signed-baseline"));
+        }
+        store.load_cached(dir.path(), &retired)?;
+        let held = store.current();
+        ensure!(held.source == "downloaded" && held.catalogue.sequence == first,
+            "previous snapshot {first} not activated: using {} catalogue {} (built-in {})",
+            held.source, held.catalogue.sequence, built_in().catalogue.sequence);
+        assert_eq!(serde_json::to_value(&held.catalogue)?, before);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let serve = |bytes: Vec<u8>| axum::routing::get(move || async move { bytes });
+        let routes = axum::Router::new()
+            .route("/partial", serve(new.clone()))
+            .route("/partial.sig", serve(old_sig.clone()))
+            .route("/candidate", serve(new))
+            .route("/candidate.sig", serve(new_sig));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let load = |source: &'static str| {
+            let client = http.clone();
+            async move { fetch_signed(&client, &format!("http://{addr}/{source}")).await }
+        };
+        let error = store.refresh_from(&["partial"], load, directory).await.unwrap_err();
+        assert!(error.to_string().contains("signature does not match"), "{error:#}");
+        assert!(Arc::ptr_eq(&held, &store.current()));
+        assert_eq!(store.pending_sequence(), None);
+        store.refresh_from(&["partial", "candidate"], load, directory).await?;
+        server.abort();
+        assert!(Arc::ptr_eq(&held, &store.current()));
+        assert_eq!(store.pending_sequence(), Some(next));
+        assert!(store.accept(first, directory).await.is_err());
+        assert!(Arc::ptr_eq(&held, &store.current()));
+        assert_eq!(store.pending_sequence(), Some(next));
+        let original = std::fs::read(&snapshot)?;
+        assert_eq!(snapshot_parts(&original)?, (old.as_slice(), old_sig.trim_ascii()));
+
+        store.accept(next, directory).await?;
+        assert_eq!(store.pending_sequence(), None);
+        let check_candidate = |loaded: &Loaded| -> Result<()> {
+            assert_eq!(loaded.source, "downloaded");
+            assert!(loaded.catalogue.skipped.is_empty(), "{:?}", loaded.catalogue.skipped);
+            assert_eq!(serde_json::to_value(&loaded.catalogue)?, after);
+            crate::music_recipes::check_catalogue(&loaded.catalogue)?;
+            Ok(())
+        };
+        check_candidate(&store.current())?;
+        assert_eq!(serde_json::to_value(&held.catalogue)?, before);
+        assert_eq!(store.publish(&old, &old_sig, verify(&old, &old_sig)?, directory).await?,
+            Publication::Stale { accepted: next });
+        assert_eq!(store.current().catalogue.sequence, next);
+        let (backup, bytes) = read_snapshot(&dir.path().join(PREVIOUS_SNAPSHOT))?
+            .context("missing or invalid previous snapshot")?;
+        assert_eq!(bytes, original);
+        assert_eq!(serde_json::to_value(&backup)?, before);
+
+        let restarted = CatalogueStore::new();
+        restarted.load_cached(dir.path(), &retired)?;
+        check_candidate(&restarted.current())
     }
 
     fn analysis_source() -> Result<Arc<Loaded>> {

@@ -1,7 +1,10 @@
 import type { Song } from '../types';
 import { stemOf } from './songStems';
+import { compatibleNativeStems } from './separationStems';
+import { readDjNativeStems } from './djSeparation';
 import { apiUrl } from './apiBase';
 import { MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE } from './playbackTempo';
+import { BufferMediaElement, mediaElementSourceSilences } from './bufferMedia';
 
 /** Web Audio mixing uses equal-power crossfades so the middle does not fall silent. */
 export function crossfadeGains(value: number): [number, number] {
@@ -47,14 +50,19 @@ export interface DjDeckSnapshot {
   bpm: number | null;
   error: string | null;
 }
+/** A deck's audio: a media element fed into the graph, or, where such a feed goes silent, a decoded buffer. */
+type DeckMedia = HTMLAudioElement | BufferMediaElement;
+type StemPreset = 'original' | 'all' | 'vocals' | 'instrumental' | 'bass' | 'drums';
+type StemRefresh = { preset?: StemPreset; runId?: number; failed?: boolean };
 interface StemVoice {
-  audio: HTMLAudioElement;
-  source: MediaElementAudioSourceNode;
+  audio: DeckMedia;
+  source: AudioNode | null;
   gain: GainNode;
   state: DjStem;
 }
 const clamped = (value: number, min: number, max: number) => Math.max(min, Math.min(max, Number.isFinite(value) ? value : min));
 const MIN_LOOP_SECONDS = 0.25;
+const STEM_DRIFT_SECONDS = 0.045;
 
 /**
  * Each deck has its own audio elements, EQ, filter, cue points, loops, stem mixer and
@@ -79,7 +87,7 @@ export class DjDeck {
   private readonly ctx: AudioContext;
   private readonly input: GainNode;
   private readonly mainGain: GainNode;
-  private readonly mainSource: MediaElementAudioSourceNode;
+  private readonly mainSource: AudioNode | null;
   private readonly eqNodes: [BiquadFilterNode, BiquadFilterNode, BiquadFilterNode];
   private readonly filterNode: BiquadFilterNode;
   private readonly delay: DelayNode;
@@ -87,22 +95,26 @@ export class DjDeck {
   private readonly wet: GainNode;
   readonly output: GainNode;
   readonly meter: AnalyserNode;
-  private readonly audio: HTMLAudioElement;
+  private readonly audio: DeckMedia;
+  private readonly buffered = mediaElementSourceSilences();
   private stemVoices: StemVoice[] = [];
   private readonly changed: () => void;
   private scratchBuffer: AudioBuffer | null = null;
   private readonly scratchStems = new Map<StemVoice, AudioBuffer>();
   private scratchRequest: AbortController | null = null;
   private scratchPromise: Promise<void> | null = null;
+  private scratchError: string | null = null;
   private scratchPrevious = 0;
   private scratchLastAt = -1;
   private scratchSources: AudioBufferSourceNode[] = [];
   private disposed = false;
   private playingRequested = false;
   private pendingSeek: number | null = null;
-  private loadingId = 0;
+  private pendingStemRefresh: StemRefresh | null = null;
+  private activeStemPreset?: StemPreset;
   private playAttempt = 0;
   private stemAttempt = 0;
+  private releaseStemWait: (() => void) | null = null;
 
   state: DjDeckSnapshot = {
     song: null, playing: false, time: 0, duration: 0, rate: 1, level: 1, filter: 0,
@@ -114,14 +126,12 @@ export class DjDeck {
   constructor(ctx: AudioContext, destination: AudioNode, changed: () => void) {
     this.ctx = ctx;
     this.changed = changed;
-    this.audio = new Audio();
-    this.audio.preload = 'metadata';
-    this.audio.crossOrigin = 'anonymous';
-    this.audio.preservesPitch = false;
-    this.mainSource = ctx.createMediaElementSource(this.audio);
     this.input = ctx.createGain();
     this.mainGain = ctx.createGain();
-    this.mainSource.connect(this.mainGain).connect(this.input);
+    this.mainGain.connect(this.input);
+    const main = this.media(this.mainGain, 'metadata');
+    this.audio = main.audio;
+    this.mainSource = main.source;
     this.eqNodes = [ctx.createBiquadFilter(), ctx.createBiquadFilter(), ctx.createBiquadFilter()];
     this.eqNodes[0].type = 'lowshelf';
     this.eqNodes[0].frequency.value = 240;
@@ -156,6 +166,7 @@ export class DjDeck {
       this.state.loopIn = Math.min(this.state.loopIn, this.state.duration);
       this.state.loopOut = Math.min(this.state.loopOut || this.state.duration, this.state.duration);
       if (!this.hasLoop()) this.state.looping = false;
+      void this.applyBufferedLoop();
       if (this.pendingSeek !== null) {
         const position = this.pendingSeek;
         this.pendingSeek = null;
@@ -165,6 +176,8 @@ export class DjDeck {
     });
     this.audio.addEventListener('timeupdate', () => this.updateTime());
     this.audio.addEventListener('ended', () => {
+      this.playAttempt++;
+      this.invalidateStemAttempt();
       if (this.playingRequested && this.state.looping && this.hasLoop()) {
         this.seek(this.state.loopIn);
         void this.play();
@@ -182,15 +195,34 @@ export class DjDeck {
     });
   }
 
+  /** A media element feeding `output`; a decoded buffer where an element's feed would go silent. */
+  private media(output: AudioNode, preload: 'metadata' | 'none'): { audio: DeckMedia; source: AudioNode | null } {
+    if (this.buffered) {
+      const audio = new BufferMediaElement(this.ctx, output);
+      audio.preload = preload;
+      audio.crossOrigin = 'anonymous';
+      return { audio, source: null };
+    }
+    const audio = new Audio();
+    audio.preload = 'metadata';
+    audio.crossOrigin = 'anonymous';
+    audio.preservesPitch = false;
+    const source = this.ctx.createMediaElementSource(audio);
+    source.connect(output);
+    return { audio, source };
+  }
+
   private updateTime(): void {
     if (this.pendingSeek !== null) return;
     this.state.time = this.audio.currentTime || 0;
-    if (this.state.looping && this.state.loopOut > this.state.loopIn && this.state.time >= this.state.loopOut) {
+    if (!this.buffered && this.state.looping && this.state.loopOut > this.state.loopIn && this.state.time >= this.state.loopOut) {
       this.seek(this.state.loopIn);
     }
-    // HTMLMediaElement clocks can drift across multiple stem files: align to the main clock.
-    if (this.state.stemMode) for (const voice of this.stemVoices) {
-      if (Math.abs(voice.audio.currentTime - this.audio.currentTime) > 0.045) voice.audio.currentTime = this.audio.currentTime;
+    if (this.state.stemMode) {
+      if (this.buffered) void this.syncBufferedStems();
+      else for (const { audio } of this.stemVoices) {
+        if (Math.abs(audio.currentTime - this.audio.currentTime) > STEM_DRIFT_SECONDS) audio.currentTime = this.audio.currentTime;
+      }
     }
     this.changed();
   }
@@ -198,12 +230,14 @@ export class DjDeck {
   load(song: Song, library: Song[]): void {
     if (this.disposed || !song.audioUrl) return;
     this.pendingSeek = null;
-    this.loadingId++;
+    this.pendingStemRefresh = null;
+    this.activeStemPreset = undefined;
     this.playAttempt++;
-    this.stemAttempt++;
+    this.invalidateStemAttempt();
     this.scratchRequest?.abort();
     this.scratchRequest = null;
     this.scratchPromise = null;
+    this.scratchError = null;
     this.scratchBuffer = null;
     this.stopScratchGrains();
     this.scratchLastAt = -1;
@@ -225,15 +259,12 @@ export class DjDeck {
       bpm: songBpm(song), error: null,
     };
     for (const stem of latestLibraryStems(song.id, library)) {
-      const audio = new Audio();
-      audio.crossOrigin = 'anonymous';
-      audio.src = stem.audioUrl!;
-      audio.preload = 'metadata';
-      audio.preservesPitch = false;
-      const source = this.ctx.createMediaElementSource(audio);
       const gain = this.ctx.createGain();
       gain.gain.value = 0;
-      source.connect(gain).connect(this.input);
+      gain.connect(this.input);
+      // a buffered stem is decoded when stem mode first needs it, not with every loaded track
+      const { audio, source } = this.media(gain, 'none');
+      audio.src = stem.audioUrl!;
       const state: DjStem = { id: stem.id, label: stemOf(stem) ?? 'other', level: 1, mute: false, solo: false };
       this.stemVoices.push({ audio, source, gain, state });
     }
@@ -248,42 +279,73 @@ export class DjDeck {
   /** Reuse the native separator's files immediately, without needing a DJ-mode restart.
    * Their source track stays on the deck: the main clock remains the transport.
    */
-  attachNativeStems(songId: string, names: string[], force = false): void {
-    if (this.disposed || this.state.song?.id !== songId) return;
-    const allowed = new Set(['vocals', 'instrumental', 'drums', 'bass', 'guitar', 'piano', 'other']);
-    const stems = [...new Set(names.filter(name => allowed.has(name)))];
-    if (!stems.length) return;
-    const loaded = this.state.stems.map(stem => stem.label).sort();
-    if (!force && loaded.length === stems.length && loaded.every((label, i) => label === [...stems].sort()[i])) return;
+  async attachNativeStems(songId: string, names: string[], force = false, runId?: number): Promise<'attached' | 'unchanged' | 'stale' | 'superseded'> {
+    if (this.disposed || this.state.song?.id !== songId) return 'superseded';
+    let stems: string[];
+    let preset = this.state.stemMode ? this.activeStemPreset : undefined;
+    if (force) {
+      const previous = this.pendingStemRefresh;
+      const refresh: StemRefresh = { runId, preset };
+      if (previous?.failed && runId !== undefined && previous.runId === runId) {
+        refresh.preset = previous.preset;
+      }
+      this.pendingStemRefresh = refresh;
+      try {
+        stems = await readDjNativeStems(songId, Array.isArray(names) ? names : []);
+        if (this.pendingStemRefresh !== refresh) return 'superseded';
+        preset = refresh.preset;
+        this.pendingStemRefresh = null;
+      } catch (error) {
+        if (this.pendingStemRefresh !== refresh) return 'superseded';
+        // Keep tracking the user's selection until retry, without delaying controls on the old voices.
+        refresh.failed = true;
+        throw error;
+      }
+    } else {
+      if (!this.pendingStemRefresh?.failed) this.pendingStemRefresh = null;
+      stems = compatibleNativeStems(names);
+    }
+    if (!stems.length) return 'stale';
+    const loaded = this.state.stems;
+    if (!force && loaded.length === stems.length && loaded.every(stem => stems.includes(stem.label))) return 'unchanged';
     const enabled = this.state.stemMode;
+    // Internal mode changes during a disk fallback must not overwrite the retry selection.
+    const failedRefresh = this.pendingStemRefresh;
+    this.pendingStemRefresh = null;
     if (enabled) this.setStemMode(false);
     this.clearStemVoices();
     for (const name of stems) {
-      const audio = new Audio();
-      audio.crossOrigin = 'anonymous';
-      audio.src = apiUrl(`/v1/library/songs/${encodeURIComponent(songId)}/stems/${encodeURIComponent(name)}`);
-      audio.preload = 'metadata';
-      audio.preservesPitch = false;
-      audio.playbackRate = this.state.rate;
-      const source = this.ctx.createMediaElementSource(audio);
       const gain = this.ctx.createGain();
       gain.gain.value = 0;
-      source.connect(gain).connect(this.input);
+      gain.connect(this.input);
+      const { audio, source } = this.media(gain, 'none');
+      audio.src = apiUrl(`/v1/library/songs/${encodeURIComponent(songId)}/stems/${encodeURIComponent(name)}`);
+      audio.playbackRate = this.state.rate;
+      if (audio instanceof BufferMediaElement && this.state.looping) audio.setLoop(this.state.loopIn, this.state.loopOut);
       this.stemVoices.push({ audio, source, gain,
         state: { id: `${songId}:${name}`, label: name, level: 1, mute: false, solo: false } });
     }
     this.state.stems = this.stemVoices.map(voice => ({ ...voice.state }));
+    this.activeStemPreset = undefined;
     this.changed();
-    if (enabled) this.setStemMode(true);
+    const applied = preset && this.stemPreset(preset);
+    if (!applied && enabled) this.setStemMode(true);
+    this.pendingStemRefresh = failedRefresh;
+    return 'attached';
   }
 
   /** The named buttons are actual separated audio, not EQ-only approximations. */
-  stemPreset(preset: 'original' | 'all' | 'vocals' | 'instrumental' | 'bass' | 'drums'): boolean {
+  stemPreset(preset: StemPreset, source: 'explicit' | 'automatic' = 'explicit'): boolean {
+    if (this.pendingStemRefresh) {
+      this.pendingStemRefresh.preset = preset;
+      if (source === 'automatic') return true;
+    }
     if (preset === 'original') { this.setStemMode(false); return true; }
     if (!this.stemVoices.length) return false;
     const available = this.stemVoices.some(voice => voice.state.label === preset);
     if (preset !== 'all' && preset !== 'instrumental' && !available) return false;
     if (preset === 'instrumental' && !this.stemVoices.some(voice => voice.state.label !== 'vocals')) return false;
+    this.activeStemPreset = preset;
     for (const voice of this.stemVoices) {
       const name = voice.state.label;
       const selected = preset === 'all' || (preset === 'instrumental' ? name !== 'vocals' : name === preset);
@@ -302,22 +364,36 @@ export class DjDeck {
       voice.audio.pause();
       voice.audio.removeAttribute('src');
       voice.audio.load();
-      voice.source.disconnect();
+      voice.source?.disconnect();
       voice.gain.disconnect();
     }
     this.stemVoices = [];
   }
 
   async play(): Promise<void> {
-    if (!this.state.song) return;
-    this.state.error = null;
+    if (this.disposed || !this.state.song) return;
     this.playingRequested = true;
+    if (this.state.scratching) return;
+    this.state.error = null;
     const attempt = ++this.playAttempt;
+    this.invalidateStemAttempt();
     try {
       await this.ctx.resume();
       if (attempt !== this.playAttempt) return;
+      if (this.audio instanceof BufferMediaElement && this.audio.paused) {
+        await this.audio.prepare();
+        if (attempt !== this.playAttempt) return;
+        if (!this.audio.decoded) throw new Error(this.audio.error?.message ?? 'Unable to play this audio file.');
+        // A cold start must not play (or record) the original while a selected preset loads.
+        while (this.state.stemMode && !this.bufferedStemsReady()) {
+          await this.prepareBufferedStems();
+          if (attempt !== this.playAttempt) return;
+        }
+        this.applyStemLevels(true);
+      }
       await this.audio.play();
       if (attempt !== this.playAttempt) return;
+      if (this.buffered) this.state.time = this.audio.currentTime;
       if (this.state.stemMode) {
         await this.playStems();
       }
@@ -336,12 +412,17 @@ export class DjDeck {
 
   pause(): void {
     this.playAttempt++;
-    this.stemAttempt++;
+    this.invalidateStemAttempt();
     this.playingRequested = false;
-    this.audio.pause();
-    this.stopStems();
+    this.pauseTransport();
     this.state.playing = false;
     this.changed();
+  }
+
+  private pauseTransport(): void {
+    this.audio.pause();
+    if (this.buffered && this.pendingSeek === null) this.state.time = this.audio.currentTime;
+    this.stopStems();
   }
 
   toggle(): void {
@@ -357,15 +438,48 @@ export class DjDeck {
     this.pendingSeek = waiting ? value : null;
     if (!waiting) {
       this.audio.currentTime = value;
-      this.syncStemClock();
+      if (this.buffered) void this.syncBufferedStems(true);
+      else this.syncStemClock();
     }
-    this.state.time = value;
+    this.state.time = this.buffered && !waiting ? this.audio.currentTime : value;
     this.changed();
   }
   private syncStemClock(): void {
-    for (const voice of this.stemVoices) {
-      voice.audio.currentTime = this.audio.currentTime;
-      voice.audio.playbackRate = this.state.rate;
+    const position = this.audio.currentTime;
+    for (const { audio } of this.stemVoices) {
+      audio.currentTime = position;
+      if (audio.playbackRate !== this.state.rate) audio.playbackRate = this.state.rate;
+    }
+  }
+
+  private async syncBufferedStems(seeking = false): Promise<void> {
+    const attempt = this.stemAttempt;
+    const position = this.audio.currentTime;
+    const resume = this.state.stemMode && this.playingRequested && !this.audio.paused &&
+      !this.state.scratching && this.bufferedStemsReady();
+    const starts: Promise<void>[] = [];
+    try {
+      for (const { audio } of this.stemVoices) {
+        // Playing a buffer at its end would rewind it, even though the main track is still advancing.
+        if (!(audio instanceof BufferMediaElement)) throw new Error('Expected buffered stem audio.');
+        if (position >= audio.playbackEnd) {
+          audio.pause();
+          continue;
+        }
+        const stemTime = audio.currentTime;
+        let drift = Math.abs(stemTime - position);
+        if (this.state.looping && stemTime >= this.state.loopIn && position >= this.state.loopIn) {
+          drift = Math.min(drift, Math.abs(this.state.loopOut - this.state.loopIn - drift));
+        }
+        if (seeking || audio.paused || drift > STEM_DRIFT_SECONDS) {
+          audio.currentTime = position;
+        }
+        if (audio.playbackRate !== this.state.rate) audio.playbackRate = this.state.rate;
+        if (resume && audio.paused) starts.push(audio.play());
+      }
+      if (starts.length) await Promise.all(starts);
+    } catch (error) {
+      if (attempt === this.stemAttempt && this.state.stemMode) this.failStems(error);
     }
   }
   private stopStems(): void {
@@ -374,6 +488,7 @@ export class DjDeck {
 
   rate(rate: number): void {
     const next = clamped(rate, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE);
+    if (this.buffered && this.pendingSeek === null) this.state.time = this.audio.currentTime;
     this.state.rate = next;
     this.audio.defaultPlaybackRate = next;
     this.audio.playbackRate = next;
@@ -411,22 +526,67 @@ export class DjDeck {
     this.changed();
   }
 
-  private async playStems(): Promise<void> {
-    const attempt = ++this.stemAttempt;
-    this.syncStemClock();
+  private invalidateStemAttempt(): void {
+    this.stemAttempt++;
+    this.releaseStemWait?.();
+    this.releaseStemWait = null;
+  }
+
+  private bufferedStemsReady(): boolean {
+    return this.stemVoices.every(({ audio }) => audio instanceof BufferMediaElement && audio.decoded);
+  }
+
+  private failStems(error: unknown): void {
+    this.state.error = error instanceof Error ? error.message : String(error);
+    this.setStemMode(false);
+  }
+
+  private async prepareBufferedStems(): Promise<void> {
+    const attempt = this.stemAttempt;
+    // Changing the selection must release play() even if a decoder never settles.
+    const cancelled = new Promise<void>(resolve => { this.releaseStemWait = resolve; });
+    const ready = Promise.all(this.stemVoices.map(async ({ audio }) => {
+      if (!(audio instanceof BufferMediaElement)) throw new Error('Expected buffered stem audio.');
+      await audio.prepare();
+      if (!audio.decoded) throw new Error(audio.error?.message ?? 'Unable to decode stem audio.');
+    }));
     try {
-      await Promise.all(this.stemVoices.map(voice => voice.audio.play()));
+      await Promise.race([ready, cancelled]);
+    } catch (error) {
+      if (attempt === this.stemAttempt) this.failStems(error);
+    } finally {
+      if (attempt === this.stemAttempt) this.releaseStemWait = null;
+    }
+  }
+
+  private async playStems(): Promise<void> {
+    this.invalidateStemAttempt();
+    const attempt = this.stemAttempt;
+    try {
+      if (this.buffered && !this.bufferedStemsReady()) {
+        await this.prepareBufferedStems();
+        if (attempt !== this.stemAttempt || !this.playingRequested || this.state.scratching) return;
+      }
+      if (this.buffered) {
+        await this.applyBufferedLoop();
+        if (attempt === this.stemAttempt) this.applyStemLevels();
+      } else {
+        this.syncStemClock();
+        await Promise.all(this.stemVoices.map(voice => voice.audio.play()));
+      }
     } catch (error) {
       if (attempt !== this.stemAttempt || !this.state.stemMode) return;
-      this.setStemMode(false);
-      this.state.error = error instanceof Error ? error.message : String(error);
-      this.changed();
+      this.failStems(error);
     }
   }
 
   setStemMode(enabled: boolean): void {
+    if (this.pendingStemRefresh) {
+      if (!enabled) this.pendingStemRefresh.preset = 'original';
+      else if (this.pendingStemRefresh.preset === 'original') this.pendingStemRefresh.preset = 'all';
+    }
     if (!this.stemVoices.length) return;
-    this.stemAttempt++;
+    this.invalidateStemAttempt();
     if (this.state.stemMode !== enabled) {
       this.stopScratchGrains();
       this.scratchRequest?.abort();
@@ -438,10 +598,15 @@ export class DjDeck {
         : this.scratchBuffer !== null;
       if (this.state.scratching) void this.prepareScratch();
     }
-    this.mainGain.gain.setTargetAtTime(enabled ? 0 : 1, this.ctx.currentTime, 0.02);
     this.applyStemLevels();
-    if (enabled && this.playingRequested && !this.state.scratching) void this.playStems();
-    else this.stopStems();
+    if (enabled && this.playingRequested && !this.state.scratching && (!this.buffered || !this.audio.paused)) {
+      void this.playStems();
+    } else {
+      this.stopStems();
+      if (enabled) for (const voice of this.stemVoices) {
+        if (voice.audio instanceof BufferMediaElement) void voice.audio.prepare();
+      }
+    }
     this.changed();
   }
 
@@ -454,12 +619,20 @@ export class DjDeck {
     this.changed();
   }
 
-  private applyStemLevels(): void {
+  private applyStemLevels(immediate = false): void {
+    // Keep the original on the bus until the whole buffered mix can start together.
+    const enabled = this.state.stemMode && (!this.buffered || this.state.scratching || this.bufferedStemsReady());
+    const now = this.ctx.currentTime;
+    const setLevel = (gain: AudioParam, level: number) => {
+      if (immediate) gain.setValueAtTime(level, now);
+      else gain.setTargetAtTime(level, now, 0.02);
+    };
+    setLevel(this.mainGain.gain, enabled ? 0 : 1);
     const solos = this.stemVoices.some(voice => voice.state.solo);
     for (const voice of this.stemVoices) {
       const state = voice.state;
-      const level = this.state.stemMode && !state.mute && (!solos || state.solo) ? state.level : 0;
-      voice.gain.gain.setTargetAtTime(level, this.ctx.currentTime, 0.02);
+      const level = enabled && !state.mute && (!solos || state.solo) ? state.level : 0;
+      setLevel(voice.gain.gain, level);
     }
   }
 
@@ -475,22 +648,39 @@ export class DjDeck {
     if (time !== null && time !== undefined) this.seek(time);
   }
   setLoopIn(): void {
+    if (this.buffered && this.pendingSeek === null) this.state.time = this.audio.currentTime;
     this.state.loopIn = clamped(this.state.time, 0, this.state.duration);
     if (!this.hasLoop()) {
       this.state.loopOut = Math.min(this.state.duration, this.state.loopIn + 4);
       if (!this.hasLoop()) this.state.looping = false;
     }
+    void this.applyBufferedLoop();
     this.changed();
   }
   setLoopOut(): void {
+    if (this.buffered && this.pendingSeek === null) this.state.time = this.audio.currentTime;
     this.state.loopOut = clamped(Math.max(this.state.loopIn + MIN_LOOP_SECONDS, this.state.time), this.state.loopIn, this.state.duration);
     this.state.looping = this.hasLoop();
+    void this.applyBufferedLoop();
     this.changed();
   }
   toggleLoop(): void {
     if (!this.hasLoop()) return;
     this.state.looping = !this.state.looping;
+    void this.applyBufferedLoop();
     this.changed();
+  }
+
+  private applyBufferedLoop(): Promise<void> | void {
+    if (!(this.audio instanceof BufferMediaElement)) return;
+    const start = this.state.looping ? this.state.loopIn : 0;
+    const end = this.state.looping ? this.state.loopOut : 0;
+    this.audio.setLoop(start, end);
+    for (const { audio } of this.stemVoices) {
+      if (audio instanceof BufferMediaElement) audio.setLoop(start, end);
+    }
+    if (this.pendingSeek === null) this.state.time = this.audio.currentTime;
+    if (this.state.stemMode && !this.audio.paused) return this.syncBufferedStems();
   }
 
   private hasLoop(): boolean {
@@ -509,7 +699,13 @@ export class DjDeck {
     this.scratchRequest = request;
     this.scratchPromise = (async () => {
       try {
-        const decode = async (source: string) => {
+        const decode = async (source: string, media?: DeckMedia) => {
+          // a buffered deck already holds the decoded track: scratch from the same audio
+          if (media instanceof BufferMediaElement) {
+            await media.prepare();
+            if (!media.decoded) throw new Error(media.error?.message ?? 'Could not read audio for scratching.');
+            return media.decoded;
+          }
           const response = await fetch(source, { signal: request.signal });
           if (!response.ok) throw new Error('Could not read audio for scratching.');
           return this.ctx.decodeAudioData(await response.arrayBuffer());
@@ -517,20 +713,23 @@ export class DjDeck {
         if (stems.length) {
           for (const voice of stems) {
             if (this.scratchStems.has(voice)) continue;
-            const decoded = await decode(voice.audio.src);
+            const decoded = await decode(voice.audio.src, voice.audio);
             if (request.signal.aborted) return;
             this.scratchStems.set(voice, decoded);
           }
         } else {
-          const decoded = await decode(url);
+          const decoded = await decode(url, this.audio);
           if (request.signal.aborted) return;
           this.scratchBuffer = decoded;
         }
+        if (this.buffered && this.state.error === this.scratchError) this.state.error = null;
+        this.scratchError = null;
         this.state.scratchReady = true;
         this.changed();
       } catch (error) {
         if (!request.signal.aborted) {
-          this.state.error = error instanceof Error ? error.message : String(error);
+          this.scratchError = error instanceof Error ? error.message : String(error);
+          this.state.error = this.scratchError;
           this.changed();
         }
       } finally {
@@ -545,11 +744,13 @@ export class DjDeck {
 
   startScratch(): void {
     if (!this.state.song) return;
+    this.playAttempt++;
+    this.invalidateStemAttempt();
     this.state.scratching = true;
+    this.pauseTransport();
+    if (this.buffered && this.state.stemMode) this.applyStemLevels();
     this.scratchPrevious = this.state.time;
     this.scratchLastAt = -1;
-    this.audio.pause();
-    this.stopStems();
     void this.ctx.resume();
     void this.prepareScratch();
     this.changed();
@@ -574,7 +775,8 @@ export class DjDeck {
     if (this.state.stemMode) {
       for (const voice of this.stemVoices) {
         const decoded = this.scratchStems.get(voice);
-        if (decoded) this.playScratchGrain(decoded, voice.gain, position, backwards, now);
+        if (!decoded || (this.buffered && position >= decoded.duration)) continue;
+        this.playScratchGrain(decoded, voice.gain, position, backwards, now);
       }
     } else if (this.scratchBuffer) {
       this.playScratchGrain(this.scratchBuffer, this.input, position, backwards, now);
@@ -624,20 +826,21 @@ export class DjDeck {
   endScratch(): void {
     if (!this.state.scratching) return;
     this.state.scratching = false;
+    if (this.buffered && this.state.stemMode) this.applyStemLevels();
     if (this.playingRequested) void this.play();
     this.changed();
   }
 
   close(): void {
     this.disposed = true;
-    this.loadingId++;
+    this.pendingStemRefresh = null;
     this.scratchRequest?.abort();
     this.pause();
     this.audio.removeAttribute('src');
     this.audio.load();
     this.clearStemVoices();
     this.stopScratchGrains();
-    this.mainSource.disconnect();
+    this.mainSource?.disconnect();
     this.mainGain.disconnect();
     this.input.disconnect();
     this.output.disconnect();

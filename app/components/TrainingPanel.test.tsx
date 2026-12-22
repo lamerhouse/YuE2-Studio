@@ -42,6 +42,7 @@ it('keeps at least one matching Flash song for training without changing the req
     await act(async () => button('Three songs').click());
     await act(async () => button('2 · trainingStepTrain').click());
     await pick(host, 'Training engine', 'ACE Music V1 Flash · HOT-Step');
+    await act(async () => button('Generate new songs').click());
     await pick(host, 'ACE Music V1 Flash · HOT-Step', 'Q8');
     const holdout = host.querySelector<HTMLInputElement>('form input[aria-invalid="true"]')!;
     expect(holdout.value).toBe('3');
@@ -74,6 +75,60 @@ it('keeps at least one matching Flash song for training without changing the req
     expect(host.textContent).not.toContain('Gradient accumulation');
     expect(host.textContent).toContain('Held out');
     expect(button('trainingStart').disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['scheduled', 'other dataset', 'finished', 'unscheduled', 'no job'])('keeps YuE2 auto-start separate from Flash: %s', async mode => {
+  const prepare = mode === 'no job' ? null : {
+    dataset: mode === 'other dataset' ? 'other' : 'set', finished: mode === 'finished',
+    train_after: mode !== 'unscheduled', stages: [], pending: [], failures: [], notices: [],
+  };
+  const state = {
+    prepare, pack: [], pack_ready: false, card_trains: true, flash_trainer_ready: true,
+    flash_limits: { max_seconds: 600, frames_per_second: 25, dit_min_frames: 8 },
+    listen: { ready: true }, runs: [], recipe_defaults: {}, recipe_fields: [],
+    datasets: [{ id: 'set', name: 'Test songs', items: [{
+      id: 'track', source: 'track.wav', title: 'Track', seconds: 120, style: 'pop', lyrics: 'Sing', lyrics_state: 'done', style_state: 'done',
+    }] }],
+  };
+  const posts = vi.fn();
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts(url, init.body ? JSON.parse(String(init.body)) : null);
+      if (prepare && url === '/v1/training/prepare/train-after') prepare.train_after = false;
+      return Response.json({});
+    }
+    return Response.json(url === '/v1/training' ? state : {
+      engine: 'hotstep', profiles: [{ id: 'q8', label: 'Q8', ready: true, recipe: { trainer: 'flash-lm-train' } }],
+    });
+  });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (text: string) => [...host.querySelectorAll('button')].find(node => node.textContent?.includes(text))!;
+  const schedule = () => [...host.querySelectorAll('label')].find(label => label.textContent?.includes('trainingTrainWhenReady'));
+  try {
+    await act(async () => root.render(<TrainingPanel />));
+    await act(async () => button('Test songs').click());
+    if (mode === 'unscheduled') expect(schedule()?.textContent).toBe('YuE2: trainingTrainWhenReadyNeedsPack');
+    await act(async () => button('2 · trainingStepTrain').click());
+    expect(schedule()?.textContent).toBe(mode === 'scheduled' ? 'YuE2: trainingTrainWhenReady' : undefined);
+    const flash = 'ACE Music V1 Flash · HOT-Step';
+    await pick(host, 'Training engine', flash);
+    expect(field(host, 'Training engine')?.value).toBe(flash);
+    expect(posts).not.toHaveBeenCalled();
+    if (mode === 'scheduled') {
+      expect(schedule()?.textContent).toBe('YuE2: trainingTrainWhenReady');
+      const checkbox = schedule()!.querySelector('input')!;
+      expect(checkbox.checked).toBe(true);
+      await act(async () => checkbox.click());
+      expect(posts.mock.calls).toEqual([['/v1/training/prepare/train-after', { train: null }]]);
+      expect(field(host, 'Training engine')?.value).toBe(flash);
+    }
+    expect(schedule()).toBeUndefined();
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -159,6 +214,133 @@ it.each([false, true])('uses the selected recipe after revisiting songs (automat
       expect(field(host, 'trainingField_preset')?.value).toBe('trainingChoice_fast');
       await press('trainingStart');
       expect(requests.get('/v1/training/runs')).toEqual({ dataset_id: 'set', name: 'Test songs', recipe });
+    }
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['manual', 'automatic', 'legacy', 'fixed', 'cancel'])('scopes memory settings and checks planner timing: %s', async mode => {
+  const automatic = mode === 'automatic' || mode === 'cancel';
+  const tape = { key: 'low_vram', kind: 'toggle', group: 'stop' };
+  const tuned = [{ field: 'preset', values: ['tuned'] }];
+  const state = {
+    pack: [], pack_ready: true, separator_ready: true, card_trains: true, listen: { ready: true }, runs: [],
+    recipe_defaults: { preset: 'balanced', lyric_timing: true, cursor_weight: 0.08, low_vram: false, ar_crop_frames: 0 },
+    recipe_fields: [
+      { key: 'preset', kind: 'choice', group: 'stop', choices: ['balanced', 'tuned'] },
+      { key: 'lyric_timing', kind: 'toggle', group: 'lyrics', shown_when: tuned },
+      { key: 'cursor_weight', kind: 'number', group: 'lyrics', shown_when: tuned },
+    ],
+    trainers: [
+      { id: 'old', label: 'Original', installed: true },
+      { id: 'new', label: 'Current', installed: true, memory_recipe_fields: [
+        tape, tape, { key: 'ar_crop_frames', kind: 'integer', group: 'window', min: 0, max: 15000, step: 500, shown_when: tuned },
+      ], recipe_presets: [{ id: 'short', label: { en: 'Short window' }, values: { preset: 'tuned', ar_crop_frames: 500 } }] },
+    ],
+    training_bases: [{ id: 'stock', label: 'Stock', installed: true }],
+    datasets: [{ id: 'set', name: 'Test songs', items: [{
+      id: 'track', source: 'track.wav', title: 'Track', seconds: 10, lyrics_state: 'done', style_state: 'done',
+    }] }],
+    prepare: automatic ? { dataset: 'set', finished: false, train_after: mode === 'cancel', stages: [], pending: [], failures: [], notices: [] } : null,
+  };
+  const posts = vi.fn();
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts(url, JSON.parse(String(init.body)));
+    return Response.json(url === '/v1/training' ? state : {});
+  });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (text: string) => [...host.querySelectorAll('button')].find(node => node.textContent?.includes(text))!;
+  const press = async (text: string) => {
+    expect(button(text)?.disabled).toBe(false);
+    await act(async () => button(text).click());
+  };
+  const input = (key: string) => [...host.querySelectorAll('label')].find(label => label.textContent?.includes(key))?.querySelector('input');
+  const enter = async (key: string, value: string) => act(async () => {
+    const control = input(key)!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(control, value);
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(<TrainingPanel />));
+    await press('Test songs');
+    await press('2 · trainingStepTrain');
+    expect(input('trainingField_low_vram')).toBeUndefined();
+    await pick(host, 'trainingTrainer', 'Current');
+    await press('trainingAdvanced');
+    expect(input('trainingField_ar_crop_frames')).toBeUndefined();
+    expect(host.textContent?.match(/trainingField_low_vram/g)).toHaveLength(1);
+    await act(async () => input('trainingField_low_vram')!.click());
+    await press('Short window');
+    expect(input('trainingField_ar_crop_frames')?.value).toBe('500');
+    const resets = () => [...host.querySelectorAll('button')].filter(node => node.textContent === 'trainingResetRecipe');
+    expect(resets()).toHaveLength(1);
+    await press('trainingAdvanced');
+    expect(input('trainingField_ar_crop_frames')).toBeUndefined();
+    expect(resets()).toHaveLength(1);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('trainingPlannerTimingConflict');
+    await press('trainingResetRecipe');
+    expect(resets()).toHaveLength(0);
+    expect(host.textContent).not.toContain('trainingPlannerTimingConflict');
+    expect(field(host, 'trainingField_preset')?.value).toBe('trainingChoice_balanced');
+    expect(input('trainingField_low_vram')?.checked).toBe(false);
+    await press('trainingAdvanced');
+    await pick(host, 'trainingField_preset', 'trainingChoice_tuned');
+    expect(input('trainingField_ar_crop_frames')?.value).toBe('0');
+    expect(input('trainingField_ar_crop_frames')?.max).toBe('15000');
+    await act(async () => input('trainingField_low_vram')!.click());
+    await enter('trainingField_ar_crop_frames', '1234');
+    expect(host.textContent).toContain('trainingPlannerTimingConflict');
+    expect(button('trainingStart').disabled).toBe(true);
+    await pick(host, 'trainingTrainer', 'Original');
+    expect(input('trainingField_low_vram')).toBeUndefined();
+    expect(field(host, 'trainingField_preset')?.value).toBe('trainingChoice_balanced');
+    if (mode === 'legacy') {
+      await press('trainingStart');
+      expect(posts).toHaveBeenCalledWith('/v1/training/runs', {
+        dataset_id: 'set', name: 'Test songs', trainer_id: 'old', base_id: 'stock',
+        recipe: { preset: 'balanced', lyric_timing: true, cursor_weight: 0.08 },
+      });
+      return;
+    }
+    await pick(host, 'trainingTrainer', 'Current');
+    expect(input('trainingField_ar_crop_frames')?.value).toBe('1234');
+    expect(input('trainingField_low_vram')?.checked).toBe(true);
+    if (automatic) {
+      await press('trainingBackSongs');
+      expect(host.textContent).toContain('trainingPlannerTimingConflict');
+      const schedule = input('trainingTrainWhenReady')!;
+      expect(schedule.closest('label')?.textContent).toBe('YuE2: trainingTrainWhenReady');
+      expect(schedule.disabled).toBe(mode !== 'cancel');
+      await act(async () => schedule.click());
+      if (mode === 'cancel') {
+        expect(posts).toHaveBeenCalledWith('/v1/training/prepare/train-after', { train: null });
+        return;
+      }
+      expect(posts).not.toHaveBeenCalled();
+      await press('2 · trainingStepTrain');
+      await press('trainingAdvanced');
+      await act(async () => input('trainingField_lyric_timing')!.click());
+    } else if (mode === 'fixed') {
+      await pick(host, 'trainingField_preset', 'trainingChoice_balanced');
+    } else {
+      await enter('trainingField_cursor_weight', '0');
+    }
+    expect(host.textContent).not.toContain('trainingPlannerTimingConflict');
+    const train = { name: 'Test songs', trainer_id: 'new', base_id: 'stock', recipe: {
+      preset: mode === 'fixed' ? 'balanced' : 'tuned', low_vram: true, ar_crop_frames: mode === 'fixed' ? 0 : 1234,
+      lyric_timing: !automatic, cursor_weight: mode === 'manual' ? 0 : 0.08,
+    } };
+    if (automatic) {
+      await press('trainingBackSongs');
+      await act(async () => input('trainingTrainWhenReady')!.click());
+      expect(posts).toHaveBeenCalledWith('/v1/training/prepare/train-after', { train });
+    } else {
+      await press('trainingStart');
+      expect(posts).toHaveBeenCalledWith('/v1/training/runs', { dataset_id: 'set', ...train });
     }
   } finally {
     await act(async () => root.unmount());

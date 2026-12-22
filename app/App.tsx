@@ -24,6 +24,8 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import { libraryChanged, librarySongsNow, queryClient, updateLibraryPlaylists, updateLibrarySongs, useLibraryPlaylists, useLibrarySongs, useSetupStatus } from './services/studioQueries';
 import { preferredTakeStrings } from './i18n/preferredTake';
 import { useGenerations } from './services/generations';
+import { useFlashAudio } from './services/useFlashAudio';
+import { FlashPlayback, FlashPreviewBar } from './components/FlashPreviewBar';
 import { observeTrayPlayerActions, publishTrayPlayback } from './services/runtimeTray';
 import { isSettingsTarget, SettingsModal } from './components/SettingsModal';
 import { Song, View, Playlist, type MusicEngine, type NativeLibrarySong } from './types';
@@ -736,10 +738,14 @@ function AppContent() {
   const [reuseData, setReuseData] = useState<{ song: Song, timestamp: number, seedMode?: ReuseSeedMode } | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const flash = useFlashAudio({
+    player: audioRef, playing: isPlaying, volume, blocked: () => winampOn() || djModeOn(),
+  });
   const pausePlayer = useCallback(() => {
+    flash.preview.stop();
     audioRef.current?.pause();
     setIsPlaying(false);
-  }, []);
+  }, [flash.preview]);
   useEffect(() => {
     const openCompare = (event: Event) => {
       const request = (event as CustomEvent<CompareRequest>).detail;
@@ -753,7 +759,8 @@ function AppContent() {
   const selectedSongRef = useRef<Song | null>(null);
   const loadedTrackRef = useRef<(Pick<Song, 'id' | 'activeVersion'> & {
     controller: AbortController;
-    recovery: 'available' | 'checking' | 'spent';
+    recovery: 'available' | 'checking' | 'spent' | 'missing';
+    wantsPlay: boolean;
     retryVersion?: string;
   }) | null>(null);
   const changePlaybackRate = useCallback((rate: number) => {
@@ -1113,21 +1120,63 @@ function AppContent() {
   const libraryQueue = useMemo(() => foldStems(librarySongs, librarySongs).songs, [librarySongs]);
   const getActiveQueue = () => (playQueue.length > 0 ? playQueue : libraryQueue);
 
-  const handlePlaybackError = useCallback(async (audio: HTMLAudioElement, error: unknown, mayBeMissing: boolean) => {
+  const handlePlaybackError = useCallback(async (
+    audio: HTMLAudioElement, error: unknown, mayBeMissing: boolean, play: (audio: HTMLAudioElement) => Promise<void>,
+  ) => {
     const loaded = loadedTrackRef.current;
     if (loaded?.recovery === 'checking') return;
     const unavailable = t('songNotAvailable');
-    if (mayBeMissing && loaded?.recovery === 'available' && loaded.activeVersion && loaded.activeVersion !== 'original') {
+    const activeVersion = loaded?.activeVersion ?? 'original';
+    let missing = loaded?.recovery === 'missing' || (mayBeMissing && activeVersion !== 'original');
+    if (mayBeMissing && loaded?.recovery === 'available') {
       const source = new URL(audio.src, audio.ownerDocument.baseURI);
       const songPath = encodeURIComponent(loaded.id);
-      if (source.pathname === `/v1/library/media/${songPath}` && source.searchParams.get('audioVersion') === loaded.activeVersion) {
+      const path = `/v1/library/media/${songPath}`;
+      const expected = new URL(apiUrl(path), audio.ownerDocument.baseURI);
+      if (source.origin === expected.origin && expected.origin !== 'null' && source.pathname === path
+          && source.searchParams.getAll('audioVersion').length === 1 && source.searchParams.get('audioVersion') === activeVersion) {
         loaded.recovery = 'checking';
         const { signal } = loaded.controller;
         // MediaError does not expose the HTTP status. HEAD checks it without downloading the audio again.
         try {
-          const media = await fetch(source.href, { method: 'HEAD', cache: 'no-store', signal });
+          const probe = new AbortController();
+          const abortProbe = () => {
+            clearTimeout(timer);
+            probe.abort();
+          };
+          const timer = setTimeout(abortProbe, 5000);
+          signal.addEventListener('abort', abortProbe, { once: true });
+          let media: Response;
+          try {
+            media = await fetch(source.href, { method: 'HEAD', cache: 'no-store', signal: probe.signal });
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', abortProbe);
+            if (probe.signal.aborted) missing = false;
+          }
           if (signal.aborted) return;
-          if (media.status === 404) {
+          if (probe.signal.aborted) throw new Error('Media check timed out');
+          if (activeVersion === 'original') {
+            missing = media.status === 404;
+            if (media.ok) {
+              loaded.recovery = 'spent';
+              const pending = pendingSeekRef.current;
+              const seconds = typeof pending === 'number' ? pending
+                : pending?.id === loaded.id && pending.version === activeVersion ? pending.seconds : audio.currentTime;
+              const recoverySeek = { id: loaded.id, version: activeVersion, seconds };
+              pendingSeekRef.current = recoverySeek;
+              signal.addEventListener('abort', () => {
+                if (pendingSeekRef.current === recoverySeek) pendingSeekRef.current = null;
+              }, { once: true });
+              const rate = audio.playbackRate;
+              source.searchParams.set('v', `${source.searchParams.get('v') ?? ''}-${Date.now()}`);
+              audio.src = source.href;
+              audio.load();
+              setLibraryPlaybackRate(audio, rate);
+              if (loaded.wantsPlay) void play(audio);
+              return;
+            }
+          } else if (media.status === 404) {
             const response = await fetch(apiUrl(`/v1/library/songs/${songPath}`), { cache: 'no-store', signal });
             if (!response.ok) throw new Error(libraryFailure(response.status, await response.text()));
             const record: NativeLibrarySong = await response.json();
@@ -1145,29 +1194,30 @@ function AppContent() {
           if (signal.aborted) return;
           loaded.recovery = 'spent';
           setIsPlaying(false);
-          failureToast(unavailable, reason);
+          failureToast(missing ? unavailable : t('unableToPlay'), reason);
           return;
         }
-        loaded.recovery = 'spent';
+        loaded.recovery = activeVersion === 'original' && missing ? 'missing' : 'spent';
       }
     }
     console.error('Playback failed:', error);
-    showToast(mayBeMissing ? unavailable : t('unableToPlay'), 'error');
+    showToast(missing ? unavailable : t('unableToPlay'), 'error');
     setIsPlaying(false);
   }, [failureToast, handleSongUpdate, showToast, t]);
   const onMediaFailure = useEffectEvent((audio: HTMLAudioElement) => {
     const error = audio.error;
     if (error && error.code !== MediaError.MEDIA_ERR_ABORTED) {
-      void handlePlaybackError(audio, error, error.code === MediaError.MEDIA_ERR_NETWORK || error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+      void handlePlaybackError(audio, error, error.code === MediaError.MEDIA_ERR_NETWORK || error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, playAudio);
     }
   });
-  const playAudio = useCallback(async (audio: HTMLAudioElement) => {
+  const playAudio = useCallback(async function playAudio(audio: HTMLAudioElement): Promise<void> {
     const loaded = loadedTrackRef.current;
+    const source = audio.src;
     try {
       await audio.play();
     } catch (err) {
-      if (loaded !== loadedTrackRef.current || loaded?.controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
-      await handlePlaybackError(audio, err, err instanceof Error && err.name === 'NotSupportedError');
+      if (source !== audio.src || loaded !== loadedTrackRef.current || loaded?.controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+      await handlePlaybackError(audio, err, err instanceof Error && err.name === 'NotSupportedError', playAudio);
     }
   }, [handlePlaybackError]);
   const playAudioFromEffect = useEffectEvent(playAudio);
@@ -1354,9 +1404,17 @@ function AppContent() {
   // Handle Playback State
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !currentSong?.audioUrl) return;
-
     const loadedTrack = loadedTrackRef.current;
+    if (!audio) return;
+    if (!currentSong?.audioUrl) {
+      if (loadedTrack) {
+        loadedTrack.controller.abort();
+        loadedTrackRef.current = null;
+        audio.pause();
+      }
+      return;
+    }
+
     const loaded = loadLibraryTrack(audio, loadedTrack?.id ?? null, {
       id: currentSong.id, audioUrl: currentSong.audioUrl, activeVersion: currentSong.activeVersion,
     }, loadedTrack?.activeVersion);
@@ -1366,8 +1424,12 @@ function AppContent() {
       loadedTrackRef.current = {
         id: currentSong.id, activeVersion: currentSong.activeVersion, controller: new AbortController(),
         recovery: isRetry ? 'spent' : 'available',
+        wantsPlay: isPlaying,
       };
       setPlaybackRate(1);
+    } else if (loadedTrack) {
+      loadedTrack.wantsPlay = isPlaying;
+      if (loadedTrack.recovery === 'checking' && isPlaying) return;
     }
     if (isPlaying) void playAudioFromEffect(audio);
     else if (!loaded) audio.pause();
@@ -1387,9 +1449,15 @@ function AppContent() {
   // Spacebar play/pause
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || winampOn() || djModeOn()) return;
+      if (e.defaultPrevented || e.code !== 'Space' || winampOn() || djModeOn()) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable) return;
+      if (flash.active) {
+        if (e.target instanceof Element && e.target.closest('button, [role="button"], [contenteditable="true"]')) return;
+        e.preventDefault();
+        if (!e.repeat) flash.toggle();
+        return;
+      }
       e.preventDefault();
       if (currentSong) {
         if (currentSong.audioUrl) {
@@ -1405,7 +1473,7 @@ function AppContent() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentSong, librarySongs]);
+  }, [currentSong, librarySongs, flash.active, flash.toggle]);
 
 
   const togglePlay = () => {
@@ -1940,6 +2008,9 @@ function AppContent() {
   // A track sent to be covered, or a score to sing, opens the form it lands in
   // and waits there as a request until the form takes it.
   const [createRequest, setCreateRequest] = useState<CreateRequest | null>(null);
+  const onScoreEditorOpened = useCallback((id: number) => {
+    setCreateRequest(current => current?.kind === 'score' && current.edit && current.id === id ? null : current);
+  }, []);
   useEffect(() => {
     const open = (event: Event) => {
       const detail = (event as CustomEvent).detail;
@@ -2222,6 +2293,7 @@ function AppContent() {
                   setShowSettingsModal(true);
                 }}
                 onGenerate={generations.generate}
+                onGenerateFlashStream={request => void generations.generate(request, flash.preview)}
                 onCancelJob={generations.cancel}
                 onCancelAll={() => void generations.cancelAll()}
                 isGenerating={generations.isGenerating}
@@ -2231,6 +2303,7 @@ function AppContent() {
                 queuedScoreComposition={queuedScoreComposition}
                 initialData={reuseData}
                 request={createRequest}
+                onScoreEditorOpened={onScoreEditorOpened}
                 playlists={playlists}
                 onCreatePlaylist={createEmptyPlaylist}
                 playlistId={createPlaylistId}
@@ -2343,8 +2416,13 @@ function AppContent() {
     queue: (songs, next) => songActionsLatest.current.queue(songs, next),
   }), []);
 
+  const playerSong = currentSong || selectedSong;
+
   return (
     <SongActionsProvider value={songActions}>
+    <FlashPlayback.Provider value={flash.active ? {
+      jobId: flash.active.jobId, paused: flash.active.paused, toggle: flash.toggle, stop: () => flash.preview.stop(),
+    } : null}>
     <div className="absolute inset-0 flex min-h-0 min-w-0 flex-col overflow-hidden bg-white dark:bg-suno text-zinc-900 dark:text-white font-sans antialiased selection:bg-pink-500/30 transition-colors duration-300">
       <div className="flex h-11 shrink-0 items-center gap-1 border-b border-zinc-200 bg-white pr-3 dark:border-white/5 dark:bg-suno-sidebar md:hidden">
         <button type="button" onClick={() => setShowLeftSidebar(true)} aria-label={t('expandSidebar')} title={t('expandSidebar')}
@@ -2372,7 +2450,8 @@ function AppContent() {
       <HubBars items={hubItems} elapsed={hubElapsed} view={hubSection} closed={hubClosed} onClosed={closeHubNotice} />
       {hubPopup && <HubPopup item={hubPopup} onClose={() => closeHubNotice(hubPopup.id)} onOpen={openHubTarget} />}
       <ShellPrompts />
-      <RvcQuickJobs songs={librarySongs} displayedJobId={displayedRvcJobId} />
+      <RvcQuickJobs songs={librarySongs} displayedJobId={displayedRvcJobId}
+        suspendedService={nativeModels === 'unknown' || nativeModels === 'offline'} />
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <Sidebar
           musicEngine={musicEngine}
@@ -2433,8 +2512,8 @@ function AppContent() {
         </Activity>
       </div>
 
-      {(currentSong || selectedSong) && <Player
-        currentSong={currentSong || selectedSong}
+      {flash.active ? <FlashPreviewBar /> : playerSong && <Player
+        currentSong={playerSong}
         isPlaying={isPlaying}
         onTogglePlay={togglePlay}
         currentTime={currentTime}
@@ -2451,11 +2530,11 @@ function AppContent() {
         onToggleShuffle={() => setIsShuffle(!isShuffle)}
         repeatMode={repeatMode}
         onToggleRepeat={() => setRepeatMode(prev => prev === 'none' ? 'all' : prev === 'all' ? 'one' : prev === 'one' ? 'stop' : 'none')}
-        isLiked={currentSong ? likedSongIds.has(currentSong.id) : false}
-        rating={currentSong ? librarySongs.find(song => song.id === currentSong.id)?.rating : undefined}
-        onToggleLike={() => currentSong && toggleLike(currentSong.id)}
-        onUnlike={() => currentSong && unlikeSongs([currentSong.id])}
-        onRate={rating => currentSong && setSongRating(currentSong.id, rating)}
+        isLiked={likedSongIds.has(playerSong.id)}
+        rating={librarySongs.find(song => song.id === playerSong.id)?.rating}
+        onToggleLike={() => toggleLike(playerSong.id)}
+        onUnlike={() => unlikeSongs([playerSong.id])}
+        onRate={rating => setSongRating(playerSong.id, rating)}
         onPlayFirst={playFirst}
       />}
 
@@ -2629,6 +2708,7 @@ function AppContent() {
         onCancel={() => setConfirmDialog(null)}
       />
     </div>
+    </FlashPlayback.Provider>
     </SongActionsProvider>
   );
 }
@@ -2636,7 +2716,7 @@ function AppContent() {
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <I18nProvider>
+      <I18nProvider communityLocales>
         <AppContent />
       </I18nProvider>
     </QueryClientProvider>

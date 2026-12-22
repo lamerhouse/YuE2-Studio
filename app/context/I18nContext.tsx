@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useState, ReactNode } from 'react';
 import { translations, Language, LANGUAGE_NAMES, TranslationKey } from '../i18n/translations';
 import { ruFixPlayerDj } from '../i18n/ruFixPlayerDj';
 
@@ -26,15 +26,64 @@ function readLanguage(): Language {
   if (typeof navigator !== 'undefined' && navigator.language?.startsWith('pt')) return 'pt';
   if (typeof navigator !== 'undefined' && /^hu(?:-|$)/i.test(navigator.language)) return 'hu';
   if (typeof navigator !== 'undefined' && /^de(?:-|$)/i.test(navigator.language)) return 'de';
+  if (typeof navigator !== 'undefined' && /^sl(?:-|$)/i.test(navigator.language)) return 'sl';
   if (typeof navigator !== 'undefined' && /^it(?:-|$)/i.test(navigator.language)) return 'it';
   return 'en';
+}
+
+function markers(text: string): string {
+  return (text.match(/\{[a-zA-Z0-9_]+\}/g) || []).sort().join('');
+}
+
+function communityStrings(language: Language, data: unknown) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      Object.keys(data).length !== 2 || !('language' in data) || data.language !== language ||
+      !('strings' in data) || !data.strings || typeof data.strings !== 'object' ||
+      Array.isArray(data.strings)) return null;
+
+  const base = translations[language];
+  const strings = new Map<TranslationKey, string>();
+  for (const [key, value] of Object.entries(data.strings)) {
+    if (key in Object.prototype || key === 'prototype' ||
+        !Object.prototype.hasOwnProperty.call(base, key)) continue;
+    const original = base[key as TranslationKey];
+    if (!original?.trim() || typeof value !== 'string' || value.length > 4096 ||
+        !value.trim() || /<[/!a-zA-Z?]/.test(value) || markers(value) !== markers(original)) continue;
+    strings.set(key as TranslationKey, value);
+  }
+  return strings;
 }
 
 export const I18nProvider: React.FC<{
   children: ReactNode;
   documentTitleKey?: 'studioWindowTitle' | 'vizTitle';
-}> = ({ children, documentTitleKey = 'studioWindowTitle' }) => {
+  communityLocales?: boolean;
+}> = ({ children, documentTitleKey = 'studioWindowTitle', communityLocales = false }) => {
   const [language, setLanguage] = useState(readLanguage);
+  // Identity distinguishes separate visits to the same language, even before effects run.
+  const request = useMemo(() => communityLocales ? { language } : null, [communityLocales, language]);
+  const [overlay, setOverlay] = useState<{
+    request: { language: Language };
+    strings: Map<TranslationKey, string>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!request) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load(current: { language: Language }) {
+      try {
+        const response = await fetch(`/v1/locales/${current.language}`, { cache: 'no-store', signal });
+        if (signal.aborted) return;
+        const strings = response.ok ? communityStrings(current.language, await response.json()) : null;
+        if (!signal.aborted) setOverlay(strings ? { request: current, strings } : null);
+      } catch {
+        if (!signal.aborted) setOverlay(null);
+      }
+    }
+    void load(request);
+    return () => controller.abort();
+  }, [request]);
 
   useEffect(() => {
     const syncLanguage = (event: StorageEvent) => {
@@ -60,8 +109,13 @@ export const I18nProvider: React.FC<{
   };
 
   const t = (key: TranslationKey): string => {
+    if (overlay && overlay.request === request) {
+      const value = overlay.strings.get(key);
+      if (value !== undefined) return value;
+    }
     if (language === 'hu') return translations.hu[key];
     if (language === 'de') return translations.de[key];
+    if (language === 'sl') return translations.sl[key];
     return translations[language][key] || key;
   };
 

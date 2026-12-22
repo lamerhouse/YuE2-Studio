@@ -8,6 +8,7 @@ import { API_BASE } from './apiBase';
 import type { NativeLibrarySong } from '../types';
 import { mapNativeLibrarySong, setNativeSongLiked, setNativeSongRating, trashNativeSongs, type NativeSongReaction } from './nativeLibrary';
 import { librarySongsNow, queryClient, useLibrarySongs } from './studioQueries';
+import { deleteTrashedSong, emptyTrash, eraseTrashedSong, RecycleBinRefusal } from './nativeLibrary';
 
 const nativeSong: NativeLibrarySong = {
   id: 'song/id',
@@ -18,11 +19,100 @@ const nativeSong: NativeLibrarySong = {
   created_at: '1',
 };
 
+describe('single trash entry deletion', () => {
+  const entry = { song: mapNativeLibrarySong(nativeSong), with: 0, trashedAt: new Date(42000), goneAt: new Date(90000) };
+  const refusal = "the system's recycle bin did not take these files, so the song stays in the studio's bin: locked";
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('distinguishes the single DELETE refusal without losing the original error text', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: refusal }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ error: refusal }, { status: 500 }))
+      .mockResolvedValueOnce(Response.json({ error: 'other ' + refusal }, { status: 409 }))
+      .mockRejectedValueOnce(new TypeError(refusal))
+      .mockResolvedValueOnce(Response.json({ error: refusal }, { status: 409 }));
+    vi.stubGlobal('fetch', request);
+    const rejected = deleteTrashedSong(nativeSong.id);
+    await expect(rejected).rejects.toBeInstanceOf(RecycleBinRefusal);
+    await expect(rejected).rejects.toThrow(refusal);
+    for (const operation of [deleteTrashedSong, deleteTrashedSong, deleteTrashedSong, emptyTrash]) {
+      const failed = operation(nativeSong.id);
+      await expect(failed).rejects.not.toBeInstanceOf(RecycleBinRefusal);
+      await expect(failed).rejects.toThrow(refusal);
+    }
+    expect(request).toHaveBeenCalledTimes(5);
+  });
+
+  it('posts only the confirmed id and trash timestamp and requires explicit HTTP and deletion success', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ deleted: true }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ deleted: false, error: 'still there' }))
+      .mockResolvedValueOnce(Response.json({ deleted: 'true' }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ deleted: true }));
+    vi.stubGlobal('fetch', request);
+    await expect(eraseTrashedSong(entry)).rejects.toThrow('409');
+    await expect(eraseTrashedSong(entry)).rejects.toThrow('still there');
+    await expect(eraseTrashedSong(entry)).rejects.toMatchObject({ reason: 'unconfirmed' });
+    await expect(eraseTrashedSong(entry)).rejects.toMatchObject({ reason: 'unconfirmed' });
+    await expect(eraseTrashedSong(entry)).resolves.toBeUndefined();
+    expect(request.mock.calls).toEqual(Array(5).fill(['/v1/library/trash/song%2Fid/erase', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm_id: nativeSong.id, trashed_at: 42 }),
+    }]));
+  });
+
+  it('rejects invalid identifiers, timestamps and groups before sending', async () => {
+    const request = vi.fn();
+    vi.stubGlobal('fetch', request);
+    for (const id of ['', '  ', '.', '..']) {
+      await expect(eraseTrashedSong({ ...entry, song: { ...entry.song, id } })).rejects.toThrow();
+    }
+    for (const time of [0, -1000, 1001, NaN]) {
+      await expect(eraseTrashedSong({ ...entry, trashedAt: new Date(time) })).rejects.toThrow();
+    }
+    await expect(eraseTrashedSong({ ...entry, with: 1 })).rejects.toMatchObject({ reason: 'invalidEntry' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
 it('recovers a catalogue song duration without copying replay-only fields', () => {
   const song = mapNativeLibrarySong({ ...nativeSong, engine_id: 'recipe-v1',
     generation_settings: { recipe: { title: 'Orchid' } },
     replay_request: { duration_seconds: 147, tokens: 'not reusable' } });
   expect(song.generationParams).toEqual({ recipe: { title: 'Orchid' }, duration_seconds: 147 });
+});
+
+describe.each(['acemusic-cpp', 'hotstep', 'audio.cpp'])('%s Flash plan duration', engine_id => {
+  const recipe = { family: 'ace_music', fields: [
+    { key: 'duration_mode', type: 'select', options: ['target', 'limit'] },
+    { key: 'auto_duration', type: 'boolean' },
+  ] };
+  const record = { ...nativeSong, engine_id, metadata: { duration_seconds: 97 },
+    replay_request: { duration_seconds: 115, music_tokens: 'not reusable' } };
+
+  describe.each([{ duration_mode: 'target' }, { duration_mode: 'limit' }, { auto_duration: true }])(
+    'with parameters %j', parameters => {
+      it.each([{}, { duration_seconds: 0 }, { duration_seconds: 'invalid' },
+        { duration_seconds: 180 }, { duration_seconds: 97 }])('preserves the original timing %j', timing => {
+        const settings = Object.freeze({ recipe, parameters, ...timing });
+        const song = mapNativeLibrarySong({ ...record, generation_settings: settings });
+        expect(song.generationParams).toEqual(settings);
+        expect(song).toMatchObject({ durationSeconds: 97, duration: '1:37' });
+        expect(mapNativeLibrarySong({ ...record, generation_settings: settings, replay_request: null })
+          .generationParams).toEqual(settings);
+      });
+    });
+
+  it.each([{ fields: [] }, { fields: [null, { key: 'duration_mode', type: 'text' }] }, { fields: 'invalid' }])(
+    'keeps replay then recording precedence without declared controls (%j)', ({ fields }) => {
+      const settings = { recipe: { ...recipe, fields }, parameters: { duration_mode: 'target', auto_duration: true } };
+      const legacy = { ...record, generation_settings: settings };
+      expect(mapNativeLibrarySong(legacy).generationParams).toEqual({ ...settings, duration_seconds: 115 });
+      expect(mapNativeLibrarySong({ ...legacy, replay_request: null }).generationParams)
+        .toEqual({ ...settings, duration_seconds: 97 });
+    });
 });
 
 describe('song reactions in the library cache', () => {

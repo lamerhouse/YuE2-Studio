@@ -21,6 +21,8 @@ use audio_post::{denoise, harmony, lifter, mastering, naturalize, Stereo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) mod master;
+
 /// Which of a song's own audio the stages run on.
 ///
 /// This is the choice that decides whether a stage can work at all. The
@@ -55,6 +57,9 @@ pub struct RemixSettings {
     /// One level per stem, 0 to 2. A stem left out keeps its own level of 1,
     /// which makes an untouched remix come back as the mix it came from.
     pub levels: BTreeMap<String, f32>,
+    /// Stereo pan per stem, from hard left (-1) to hard right (1). Omitted stems stay centred.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pans: BTreeMap<String, f32>,
     /// Hold the sum under the peak. On by default, because a stack that
     /// clips throws away the headroom the stage above it worked for.
     pub limit: bool,
@@ -62,7 +67,7 @@ pub struct RemixSettings {
 
 impl Default for RemixSettings {
     fn default() -> Self {
-        Self { levels: BTreeMap::new(), limit: true }
+        Self { levels: BTreeMap::new(), pans: BTreeMap::new(), limit: true }
     }
 }
 
@@ -252,43 +257,72 @@ pub struct RunSource {
     pub stems: Vec<(String, PathBuf)>,
 }
 
+impl RunSource {
+    pub(super) fn validate_remix_stems(&self) -> Result<&str> {
+        let stem = self.stem.as_deref()
+            .context("the stages must run on one stem: a remix of a whole mix would double it")?;
+        ensure!(!self.stems.is_empty(), "this track has no stems to put back together; separate it first");
+        let mut names = std::collections::HashSet::new();
+        for (name, _) in &self.stems {
+            ensure!(crate::separation::known_stems().contains(&name.as_str()), "unknown stem {name}");
+            ensure!(names.insert(name.as_str()), "duplicate stem {name}");
+        }
+        ensure!(names.contains(stem), "The source stem is missing.");
+        ensure!(
+            crate::separation::STEM_FAMILIES.iter().any(|family| names.iter().all(|name| family.contains(name))),
+            "Cannot remix stems from different separators."
+        );
+        Ok(stem)
+    }
+}
+
 /// Sums the stems back together: the processed audio in place of the stem it
 /// came from, the rest at their own levels, and the whole under the peak.
 ///
 /// An untouched remix is the mix the stems were separated from, which is what
 /// makes the levels worth trusting: a stem turned down is heard as turned down.
 pub fn remix(source: &RunSource, processed: &Stereo, settings: &RemixSettings) -> Result<Stereo> {
-    let stem = source
-        .stem
-        .as_deref()
-        .context("the stages must run on one stem: a remix of a whole mix would double it")?;
-    if source.stems.is_empty() {
-        bail!("this track has no stems to put back together; separate it first");
-    }
-
-    ensure!(source.stems.iter().any(|(name,_)|name==stem), "The source stem is missing.");
+    let stem = source.validate_remix_stems()?;
     ensure!(settings.levels.values().all(|level| (0.0..=2.0).contains(level)), "Stem levels must be between zero and two.");
-    let mut parts: Vec<(Stereo, f32)> = Vec::with_capacity(source.stems.len());
+    for (name, pan) in &settings.pans {
+        ensure!(source.stems.iter().any(|(active, _)| active == name), "Cannot pan inactive stem {name}.");
+        ensure!(pan.is_finite() && (-1.0..=1.0).contains(pan), "Pan for {name} must be between -1 and 1.");
+    }
+    let mut parts = Vec::with_capacity(source.stems.len());
     for (name, path) in &source.stems {
         let level = settings.levels.get(name).copied().unwrap_or(1.0);
+        let pan = settings.pans.get(name).copied().unwrap_or(0.0);
         let audio = if name == stem { processed.clone() } else { crate::audio_pcm::decode_stereo(path)? };
-        parts.push((audio, level));
+        parts.push((audio, level, pan));
     }
 
     // The separator writes one rate for all of its stems; anything else is
     // brought up to it rather than letting the sum play at two speeds.
-    let rate = parts.iter().map(|(audio, _)| audio.rate).max().unwrap_or(processed.rate);
-    for (audio, _) in &mut parts {
+    let rate = parts.iter().map(|(audio, ..)| audio.rate).max().unwrap_or(processed.rate);
+    for (audio, ..) in &mut parts {
         if audio.rate != rate {
             *audio = audio.resampled(rate)?;
         }
     }
-    let frames = parts.iter().map(|(audio, _)| audio.frames()).max().unwrap_or(0);
+    let frames = parts.iter().map(|(audio, ..)| audio.frames()).max().unwrap_or(0);
     let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
-    for (audio, level) in &mut parts {
-        let level = *level;
+    for (audio, level, pan) in parts {
+        // StereoPannerNode folds the opposite channel into the nearer one.
+        // cos(pi/2) in floating point would leak audio at hard pan.
+        let (cross, direct) = if pan.abs() == 1.0 {
+            (1.0, 0.0)
+        } else {
+            (pan.abs() * std::f32::consts::FRAC_PI_2).sin_cos()
+        };
         // a stem a fraction of a frame longer would otherwise clip its tail
-        for (index, (l, r)) in audio.left.iter().zip(&audio.right).enumerate() {
+        for (index, (&l, &r)) in audio.left.iter().zip(&audio.right).enumerate() {
+            let (l, r) = if pan < 0.0 {
+                (l + r * cross, r * direct)
+            } else if pan > 0.0 {
+                (l * direct, r + l * cross)
+            } else {
+                (l, r)
+            };
             left[index] += l * level;
             right[index] += r * level;
         }
@@ -311,6 +345,9 @@ pub fn render_preview(
     on_stage: impl Fn(&'static str),
 ) -> Result<()> {
     request.validate_mix_scope()?;
+    if request.remix.is_some() {
+        source.validate_remix_stems()?;
+    }
     if let Some(region) = request.region {
         let (mut planes, rate) = crate::audio_pcm::decode_channels(&source.path)?;
         ensure!((1..=2).contains(&planes.len()), "Range processing requires a mono or stereo recording.");
@@ -428,6 +465,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stem_remix_accepts_each_family_and_shared_subsets() {
+        for names in crate::separation::STEM_FAMILIES.into_iter().chain([&["vocals"][..], &["bass", "piano"]]) {
+            let source = RunSource {
+                path: PathBuf::from("source.wav"),
+                stem: Some(names[0].into()),
+                stems: names.iter().map(|name| (name.to_string(), PathBuf::from(format!("{name}.wav")))).collect(),
+            };
+            assert_eq!(source.validate_remix_stems().unwrap(), names[0]);
+        }
+    }
+
+    #[test]
+    fn stem_remix_rejects_incompatible_duplicate_and_unknown_parts_before_reading() {
+        let root = tempfile::tempdir().unwrap();
+        let preview = root.path().join("preview.wav");
+        let processed = Stereo::new(vec![0.1], vec![0.1], 44_100);
+        for (first, second, problem) in [
+            ("instrumental", "drums", "different separators"),
+            ("other", "ac_guitar", "different separators"),
+            ("vocals", "vocals", "duplicate stem"),
+            ("vocals", "unknown", "unknown stem"),
+        ] {
+            let source = RunSource {
+                path: root.path().join("missing.wav"),
+                stem: Some(first.into()),
+                stems: vec![(first.into(), root.path().join("missing.wav")), (second.into(), root.path().join("rest.wav"))],
+            };
+            let request = ProcessRequest {
+                source: Source::Stem(first.into()), remix: Some(Default::default()), ..Default::default()
+            };
+            let error = remix(&source, &processed, &RemixSettings::default()).unwrap_err();
+            assert!(error.to_string().contains(problem), "{error}");
+            let error = render_preview(&source, &preview, None, &request, None, |_| panic!()).unwrap_err();
+            assert!(error.to_string().contains(problem), "{error}");
+            assert!(!preview.exists());
+        }
+    }
+
+    #[test]
+    fn stem_processing_without_remix_leaves_unrelated_parts_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ac_guitar.wav");
+        crate::separation::write_wav_stereo(&path, &[0.25; 2048]).unwrap();
+        let other = root.path().join("other.wav");
+        std::fs::write(&other, b"untouched").unwrap();
+        let source = RunSource {
+            path: path.clone(),
+            stem: Some("ac_guitar".into()),
+            stems: vec![("ac_guitar".into(), path), ("other".into(), other.clone())],
+        };
+        let request = ProcessRequest {
+            source: Source::Stem("ac_guitar".into()),
+            normalize: Some(NormalizeSettings { peak_clip: 0 }),
+            ..Default::default()
+        };
+        render_preview(&source, &root.path().join("preview.flac"), None, &request, None, |_| {}).unwrap();
+        assert_eq!(std::fs::read(other).unwrap(), b"untouched");
+    }
+
+    #[test]
     fn region_and_remix_are_refused_before_the_source_is_read_or_a_preview_is_written() {
         let root = tempfile::tempdir().unwrap();
         let preview = root.path().join("preview.wav");
@@ -528,7 +625,7 @@ mod tests {
 /// has to come back as the mix the stems were separated from, and a level set
 /// has to be heard as that level.
 #[test]
-    fn an_untouched_remix_gives_the_mix_back_and_levels_are_heard() {
+    fn an_untouched_stem_remix_gives_the_mix_back_and_levels_are_heard() {
         let dir = std::env::temp_dir().join(format!("remix-{}", uuid::Uuid::now_v7().simple()));
         std::fs::create_dir_all(&dir).expect("temp folder");
         let tone = |hz: f32, frames: usize| {
@@ -561,7 +658,7 @@ mod tests {
         // a stem turned down is heard as turned down, and a muted one is gone
         let mut levels = BTreeMap::new();
         levels.insert("other".to_string(), 0.0);
-        let quiet = remix(&source, &processed, &RemixSettings { levels, limit: true }).expect("remix");
+        let quiet = remix(&source, &processed, &RemixSettings { levels, limit: true, ..Default::default() }).expect("remix");
         let worst = quiet.left.iter().zip(&processed.left).map(|(m, v)| (m - v).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-4, "only the processed stem is left, worst difference {worst}");
 
@@ -571,6 +668,79 @@ mod tests {
         assert_eq!(longer.frames(), 9_600);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stereo_pan_folds_both_processed_and_disk_stems_before_limiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.wav");
+        crate::audio_pcm::write_wav_f32(&other, &Stereo::new(vec![0.125], vec![-0.25], 48_000)).unwrap();
+        let source = RunSource {
+            path: dir.path().join("vocals.wav"),
+            stem: Some("vocals".into()),
+            stems: vec![("vocals".into(), dir.path().join("vocals.wav")), ("other".into(), other)],
+        };
+        let processed = Stereo::new(vec![0.5], vec![0.25], 48_000);
+        let legacy = serde_json::json!({"levels": {"vocals": 0.5, "other": 2.0}, "limit": false});
+        let mut settings: RemixSettings = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&settings).unwrap(), legacy);
+        let mix = |settings: &RemixSettings| {
+            let audio = remix(&source, &processed, settings).unwrap();
+            (audio.left[0], audio.right[0])
+        };
+        assert_eq!(mix(&settings), (0.5, -0.375));
+        for (pan, expected) in [
+            (0.0, (0.5, -0.375)),
+            (-1.0, (0.125, 0.0)),
+            (1.0, (0.0, 0.125)),
+        ] {
+            settings.pans = BTreeMap::from([("vocals".into(), pan), ("other".into(), pan)]);
+            assert_eq!(mix(&settings), expected);
+        }
+
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        for (pan, left, right) in [
+            (-0.5, 0.25 + 0.375 * k, -0.5 + 0.375 * k),
+            (0.5, 0.25 - 0.25 * k, 0.125 - 0.25 * k),
+        ] {
+            settings.pans = BTreeMap::from([("vocals".into(), pan), ("other".into(), -pan)]);
+            let (l, r) = mix(&settings);
+            assert!((l - left).abs() < 1e-6 && (r - right).abs() < 1e-6, "pan {pan}: {l}, {r}");
+        }
+
+        settings.levels.insert("vocals".into(), 2.0);
+        settings.pans = BTreeMap::from([("vocals".into(), -1.0), ("other".into(), 1.0)]);
+        assert_eq!(mix(&settings), (1.5, -0.25));
+        settings.limit = true;
+        let (left, right) = mix(&settings);
+        assert!((left - 0.99).abs() < 1e-6);
+        assert!((right + 0.165).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remix_rejects_invalid_pan_values_and_absent_stems() {
+        let source = RunSource {
+            path: PathBuf::from("vocals.wav"),
+            stem: Some("vocals".into()),
+            stems: vec![("vocals".into(), PathBuf::from("vocals.wav"))],
+        };
+        let processed = Stereo::new(vec![0.5], vec![0.25], 48_000);
+        for (name, pan) in [
+            ("vocals", f32::NAN),
+            ("vocals", f32::INFINITY),
+            ("vocals", f32::NEG_INFINITY),
+            ("vocals", -1.01),
+            ("vocals", 1.01),
+            ("unknown", 0.0),
+            ("bass", 0.5),
+        ] {
+            let settings = RemixSettings {
+                pans: BTreeMap::from([(name.into(), pan)]),
+                ..Default::default()
+            };
+            let error = remix(&source, &processed, &settings).unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
 #[test]

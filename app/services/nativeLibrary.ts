@@ -89,6 +89,7 @@ function stringMetadata(metadata: Record<string, unknown> | null | undefined, ke
 
 /** The one user of this desktop studio; every song in its library is theirs. */
 export const LOCAL_USER_ID = 'local-studio';
+export const aceMusicEngineName = 'acemusic.cpp';
 
 /** Engine IDs persisted by the standalone studios survive library migration. */
 export function nativeMusicEngineName(id: string | undefined): string {
@@ -97,7 +98,7 @@ export function nativeMusicEngineName(id: string | undefined): string {
     case 'minimaxmusic-cpp': return 'MiniMax Music 3';
     case 'audio.cpp': return 'audio.cpp';
     case 'hotstep': return 'HOT-Step';
-    case 'acemusic-cpp': return 'Serveurperso · acemusic.cpp';
+    case 'acemusic-cpp': return aceMusicEngineName;
     case 'recipe-v1': return 'Studio Runtime';
     default: return 'YuE2';
   }
@@ -120,6 +121,17 @@ export function cloudMusicModelName(song: Song): string | undefined {
 function savedParameters(song: NativeLibrarySong) {
   const settings = song.generation_settings ?? undefined;
   if (!settings?.recipe && !['yue2-cpp', 'acestep-cpp', 'audio.cpp', 'hotstep', 'acemusic-cpp', 'recipe-v1'].includes(song.engine_id)) return settings;
+  const recipe = settings?.recipe as import('./musicRecipes').MusicRecipe | undefined;
+  if (recipe?.family === 'ace_music' && Array.isArray(recipe.fields)
+      && ['acemusic-cpp', 'hotstep', 'audio.cpp'].includes(song.engine_id)) {
+    const parameters = settings?.parameters as import('./musicRecipes').RecipeParameters | undefined;
+    const mode = parameters?.duration_mode;
+    // Neither replay timing nor the recording can reconstruct the original plan.
+    if ((mode === 'target' || mode === 'limit')
+        && recipe.fields.some(field => field?.key === 'duration_mode' && field.type === 'select')) return settings;
+    if (parameters?.auto_duration === true
+        && recipe.fields.some(field => field?.key === 'auto_duration' && field.type === 'boolean')) return settings;
+  }
   const replay = song.replay_request as Record<string, unknown> | undefined;
   const resolved: Record<string, unknown> = {};
   if (savedSongDuration(settings) === undefined) {
@@ -384,9 +396,27 @@ export interface TrashedSong {
   with: number;
 }
 
-async function trashRequest<T>(path: string, method: string): Promise<T> {
-  const response = await fetch(path, { method });
+export class RecycleBinRefusal extends Error {}
+
+export class TrashEraseError extends Error {
+  constructor(readonly reason: 'invalidEntry' | 'unconfirmed') {
+    super(reason);
+  }
+}
+
+async function trashRequest<T>(path: string, method: string, payload?: object): Promise<T> {
+  const response = await fetch(path, payload === undefined ? { method } : {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
   const body = await response.json().catch(() => null) as (T & { error?: unknown }) | null;
+  if (response.status === 409 && method === 'DELETE' && path !== '/v1/library/trash'
+      && typeof body?.error === 'string'
+      && body.error.startsWith("the system's recycle bin did not take these files, so the song stays in the studio's bin: ")) {
+    throw new RecycleBinRefusal(body.error);
+  }
+  if (response.ok && body === null && path.endsWith('/erase') && method === 'POST') {
+    throw new TrashEraseError('unconfirmed');
+  }
   if (!response.ok || body === null) throw new Error(typeof body?.error === 'string' ? body.error : `the bin did not answer (${response.status})`);
   return body;
 }
@@ -405,6 +435,26 @@ export async function restoreTrashedSong(id: string): Promise<void> {
 
 export async function deleteTrashedSong(id: string): Promise<void> {
   await trashRequest(`/v1/library/trash/${encodeURIComponent(id)}`, 'DELETE');
+}
+
+export function canEraseSingleSong(entry: TrashedSong): boolean {
+  const { id } = entry.song;
+  const seconds = entry.trashedAt.getTime() / 1000;
+  return entry.with === 0 && typeof id === 'string' && id.trim().length > 0 && id !== '.' && id !== '..'
+    && Number.isInteger(seconds) && seconds > 0;
+}
+
+export async function eraseTrashedSong(entry: TrashedSong): Promise<void> {
+  if (!canEraseSingleSong(entry)) throw new TrashEraseError('invalidEntry');
+  const { id } = entry.song;
+  const result = await trashRequest<{ deleted: boolean; error?: unknown }>(
+    `/v1/library/trash/${encodeURIComponent(id)}/erase`, 'POST',
+    { confirm_id: id, trashed_at: entry.trashedAt.getTime() / 1000 },
+  );
+  if (result.deleted !== true) {
+    if (typeof result.error === 'string' && result.error.trim()) throw new Error(result.error);
+    throw new TrashEraseError('unconfirmed');
+  }
 }
 
 export async function emptyTrash(): Promise<void> {

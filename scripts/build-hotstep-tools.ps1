@@ -9,7 +9,9 @@ param(
     [switch]$Cuda12TrainerBackend,
     # Prepare a candidate without changing the installed version's download pins.
     [ValidatePattern('^[0-9a-f]{40}$')]
-    [string]$SourceCommit
+    [string]$SourceCommit,
+    [ValidateRange(1, 2147483647)]
+    [int]$Parallelism = [Environment]::ProcessorCount
 )
 
 # Builds HOT-Step's tools at the pinned commit.
@@ -42,6 +44,88 @@ if ($SourceCommit) {
 }
 $buildRoot = if ($env:YUE_ENGINE_BUILD_ROOT) { $env:YUE_ENGINE_BUILD_ROOT } else { $env:TEMP }
 $worktree = Join-Path $buildRoot "hotstep-$($source.commit.Substring(0, 8))"
+
+function Copy-HotStepBinary([string]$Path, [string]$Destination) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf) -or
+        (Get-Item -LiteralPath $Path -ErrorAction Stop).Length -eq 0) {
+        throw "Missing or empty HOT-Step binary: $Path"
+    }
+    Copy-Item -LiteralPath $Path -Destination $Destination -Force -ErrorAction Stop
+}
+
+function Install-HotStepRuntime {
+    param(
+        [string]$BinDirectory,
+        [string]$Destination,
+        [ValidateSet('cpu', 'cuda12', 'cuda13')][string]$Build,
+        [Parameter(Mandatory)][string[]]$Variants,
+        [string[]]$Tools,
+        [hashtable]$Shipped,
+        [string]$Commit,
+        [string]$CpuPatchHash,
+        [string]$CudaArchitecture,
+        [switch]$CaptionOnly
+    )
+    if ($CaptionOnly) { $Tools = @('ace-caption') }
+    foreach ($tool in $Tools) {
+        Copy-HotStepBinary (Join-Path $BinDirectory "$tool.exe") (Join-Path $Destination $Shipped[$tool])
+    }
+    $libraries = @('ggml', 'ggml-base') + $Variants
+    if ($Build -ne 'cpu' -and -not $CaptionOnly) { $libraries += 'ggml-cuda' }
+    foreach ($library in $libraries) {
+        Copy-HotStepBinary (Join-Path $BinDirectory "$library.dll") $Destination
+    }
+    $stamp = [pscustomobject]@{
+        commit = $Commit
+        ggml_cpu_patch_sha256 = $CpuPatchHash
+        build = $Build
+        cuda_architecture = $CudaArchitecture
+        runtimes = @($Tools | ForEach-Object { $Shipped[$_] })
+    }
+    [System.IO.File]::WriteAllText((Join-Path $Destination 'runtime.json'), ($stamp | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Get-MidiCuda12Dependencies([string]$Setup, [string]$Backend) {
+    # cmd does not rescan the value of a delayed expansion for embedded exclamation marks.
+    $previousBackend = $env:HOTSTEP_MIDI_BACKEND
+    try {
+        $env:HOTSTEP_MIDI_BACKEND = $Backend
+        $inspect = "$Setup && set `"VSLANG=1033`" && dumpbin /NOLOGO /DEPENDENTS `"!HOTSTEP_MIDI_BACKEND!`""
+        $lines = & cmd.exe /d /v:on /s /c $inspect
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $Backend (exit $LASTEXITCODE)." }
+        return $lines
+    } finally {
+        $env:HOTSTEP_MIDI_BACKEND = $previousBackend
+    }
+}
+
+function Install-MidiCuda12Runtime {
+    param(
+        [string[]]$DependencyLines,
+        [string]$ToolkitRoot,
+        [string]$Destination,
+        [string]$ExpectedHash
+    )
+    $dependencies = foreach ($line in $DependencyLines) {
+        if ($line -match '^\s*([\w.+-]+\.dll)\s*$') { $Matches[1] }
+    }
+    if (-not $dependencies) { throw 'No DLL dependencies recognized in dumpbin output for ggml-cuda.dll.' }
+    $runtime = 'cudart64_12.dll'
+    foreach ($dependency in $dependencies) {
+        if ($dependency -match '^cudart(?:32|64)?(?:_\d+)?\.dll$' -and $dependency -ne $runtime) {
+            throw "Unexpected CUDA Runtime dependency: $dependency"
+        }
+    }
+    if ($dependencies -contains $runtime) {
+        $staged = Join-Path $Destination $runtime
+        Copy-HotStepBinary (Join-Path $ToolkitRoot "bin\$runtime") $staged
+        $actualHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($actualHash -ne $ExpectedHash) {
+            throw "SHA256 mismatch for $staged (expected $ExpectedHash, got $actualHash)"
+        }
+    }
+    Copy-HotStepBinary (Join-Path $ToolkitRoot 'LICENSE') (Join-Path $Destination 'CUDA-LICENSE.txt')
+}
 
 function Get-VcVars64 {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -137,7 +221,7 @@ $variants = [regex]::Matches($ninja, '(?m)^build (ggml-cpu-[a-z0-9_]+): phony') 
 if ($variants.Count -eq 0) { throw 'The configured build has no processor variants of ggml-cpu.' }
 $cudaTarget = if ($Build -eq 'cpu') { '' } else { 'ggml-cuda' }
 $targets = if ($Cuda12TrainerBackend) { $cudaTarget } else { "$($tools -join ' ') $cudaTarget $($variants -join ' ')" }
-$command = "$setup && set `"VSLANG=1033`" && cmake --build `"$buildDirectory`" --target $targets --parallel $([Environment]::ProcessorCount)"
+$command = "$setup && set `"VSLANG=1033`" && cmake --build `"$buildDirectory`" --target $targets --parallel $Parallelism"
 Push-Location (Join-Path $worktree $source.source_dir)
 try { & cmd.exe /d /v:on /s /c $command | Out-Host } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { throw 'The HOT-Step tools build failed.' }
@@ -161,21 +245,30 @@ if ($Cuda12TrainerBackend) {
 if (Test-Path $output) { Remove-Item -Recurse -Force $output }
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $shipped = @{ $source.target = $source.shipped_as; $midi.target = $midi.shipped_as; 'ace-caption' = 'ace-caption.exe'; 'flash-corpus' = 'flash-corpus.exe' }
-foreach ($tool in $tools) {
-    $built = Join-Path $binDirectory "$tool.exe"
-    if (-not (Test-Path $built)) { throw "The build completed without $tool.exe." }
-    Copy-Item $built (Join-Path $output $shipped[$tool]) -Force
+$runtimeParameters = @{
+    BinDirectory = $binDirectory
+    Build = $Build
+    Variants = $variants
+    Tools = $tools
+    Shipped = $shipped
+    Commit = $source.commit
+    CpuPatchHash = $cpuPatchHash
+    CudaArchitecture = $CudaArchitecture
 }
-Get-ChildItem -Path $binDirectory -Filter 'ggml*.dll' -File | Copy-Item -Destination $output -Force
+Install-HotStepRuntime @runtimeParameters -Destination $output
+if ($Build -eq 'cuda12') {
+    $backend = Join-Path $output 'ggml-cuda.dll'
+    $dependencies = Get-MidiCuda12Dependencies -Setup $setup -Backend $backend
+    # distribution/components-src/engines.json: windows-x86_64 required.cudart64_12.dll
+    $runtimeHash = '760c38928bbe5759f7b31ed6692599eb7ec83cedd5702e84c2b72028a89837e1'
+    Install-MidiCuda12Runtime -DependencyLines $dependencies -ToolkitRoot $cuda12Root -Destination $output -ExpectedHash $runtimeHash
+}
 Copy-Item (Join-Path $worktree "$($source.source_dir)\LICENSE") (Join-Path $output 'LICENSE-HOT-Step.txt') -Force
 Copy-Item (Join-Path $ggml 'LICENSE') (Join-Path $output 'LICENSE-ggml.txt') -Force
 if ($Build -eq 'cuda13') {
     $toolkitRoot = Split-Path -Parent (Split-Path -Parent (Get-Command nvcc -CommandType Application).Source)
     Copy-Item (Join-Path $toolkitRoot 'LICENSE') (Join-Path $output 'CUDA-LICENSE.txt') -Force
 }
-
-$stamp = [pscustomobject]@{ commit = $source.commit; ggml_cpu_patch_sha256 = $cpuPatchHash; build = $Build; cuda_architecture = $CudaArchitecture; runtimes = @($tools | ForEach-Object { $shipped[$_] }) }
-[System.IO.File]::WriteAllText((Join-Path $output 'runtime.json'), ($stamp | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 
 $assetName = switch ($Build) { 'cuda13' { $source.asset } 'cuda12' { $midi.cuda12_asset } 'cpu' { $midi.cpu_asset } }
 $zip = Join-Path (Split-Path -Parent $output) $assetName
@@ -188,13 +281,9 @@ if ($Build -eq 'cuda13') {
     $captioner = "$output-caption"
     if (Test-Path $captioner) { Remove-Item -Recurse -Force $captioner }
     New-Item -ItemType Directory -Force -Path $captioner | Out-Null
-    $caption = Join-Path $binDirectory 'ace-caption.exe'
-    if (-not (Test-Path $caption)) { throw 'The build completed without ace-caption.exe.' }
-    Copy-Item $caption $captioner -Force
-    Get-ChildItem -Path $binDirectory -Filter 'ggml*.dll' -File | Where-Object { $_.Name -ne 'ggml-cuda.dll' } | Copy-Item -Destination $captioner -Force
+    Install-HotStepRuntime @runtimeParameters -Destination $captioner -CaptionOnly
     Copy-Item (Join-Path $worktree "$($source.source_dir)\LICENSE") (Join-Path $captioner 'LICENSE-HOT-Step.txt') -Force
     Copy-Item (Join-Path $ggml 'LICENSE') (Join-Path $captioner 'LICENSE-ggml.txt') -Force
-    Copy-Item (Join-Path $output 'runtime.json') $captioner
     $captionZip = Join-Path (Split-Path -Parent $output) $source.caption_asset
     if (Test-Path $captionZip) { Remove-Item -Force $captionZip }
     Compress-Archive -Path "$captioner\*" -DestinationPath $captionZip -Force

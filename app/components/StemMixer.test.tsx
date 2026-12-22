@@ -3,8 +3,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StemMixer } from './StemMixer';
 
+let language: 'en' | 'sl' = 'en';
+
 vi.mock('../context/I18nContext', () => ({
-  useI18n: () => ({ language: 'en', t: (key: string) => key }),
+  useI18n: () => ({ language, t: (key: string) => key }),
 }));
 vi.mock('../services/audioGraph', () => ({ keepContextRunning: () => () => {} }));
 vi.mock('./AudioWaveform', () => ({
@@ -184,6 +186,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   act(() => root.unmount());
+  language = 'en';
   host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -196,16 +199,180 @@ const click = async (selector: string) => {
 };
 
 const play = () => click('[aria-label="stemMixPlay"]');
-const seekTo = async (fraction: number) => {
-  const bar = host.querySelector<HTMLInputElement>('input[aria-label="position"]');
+const setSlider = async (label: string, value: number) => {
+  const bar = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
   expect(bar).not.toBeNull();
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
   await act(async () => {
-    setValue.call(bar, String(fraction));
+    setValue.call(bar, String(value));
     bar!.dispatchEvent(new Event('input', { bubbles: true }));
   });
 };
+const seekTo = (fraction: number) => setSlider('position', fraction);
 const seekHalfway = () => seekTo(0.5);
+
+const renderSave = async (onSaveMix: NonNullable<React.ComponentProps<typeof StemMixer>['onSaveMix']>,
+  names = stems, mixUrl = '/mix.wav', mixDisabled = false) => {
+  await act(async () => {
+    root.render(React.cloneElement(mixer(names, mixUrl), { onSaveMix, mixDisabled }));
+  });
+};
+const saveButton = () => Array.from(host.querySelectorAll('button')).find(button =>
+  button.textContent === 'Save mix as a new track' || button.textContent === 'Saving mix…');
+
+it('keeps visible and accessible slider values in sync through edits and double-click resets', async () => {
+  const row = host.querySelector('[data-testid="stem-row-vocals"]')!;
+  const volume = row.querySelector<HTMLInputElement>('[aria-label="stemMixVolume: vocals"]')!;
+  const pan = row.querySelector<HTMLInputElement>('[aria-label="stemMixPan: vocals"]')!;
+  const expectReadout = (slider: HTMLInputElement, text: string) => {
+    expect(slider.getAttribute('aria-valuetext')).toBe(text);
+    expect(slider.parentElement!.textContent).toBe(text);
+  };
+  expectReadout(volume, '+0.0 dB');
+  expectReadout(pan, 'C');
+  await setSlider('stemMixVolume: vocals', 0.01);
+  expectReadout(volume, '-40.0 dB');
+  await setSlider('stemMixVolume: vocals', 0);
+  await setSlider('stemMixPan: vocals', -0.42);
+  expectReadout(volume, '-∞ dB');
+  expectReadout(pan, 'L42');
+  await setSlider('stemMixPan: vocals', 1);
+  expectReadout(pan, 'R100');
+  act(() => { volume.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  expect(volume.value).toBe('1');
+  expectReadout(volume, '+0.0 dB');
+  expectReadout(pan, 'R100');
+  act(() => { pan.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  expect(pan.value).toBe('0');
+  expectReadout(pan, 'C');
+});
+
+it('labels each control with the full stem name and sends its ID to edit and download', async () => {
+  const name = 'Основной вокал — длинное название дорожки';
+  const onEdit = vi.fn();
+  const onDownload = vi.fn();
+  await act(async () => {
+    root.render(React.cloneElement(mixer(), {
+      label: (stem: string) => stem === 'vocals' ? name : stem, onEdit, onDownload,
+    }));
+  });
+  const row = host.querySelector('[data-testid="stem-row-vocals"]')!;
+  expect(row.textContent).toContain(name);
+  for (const key of ['stemMixMute', 'stemMixSolo', 'stemMixVolume', 'stemMixPan', 'audioEditor', 'stemMixSave']) {
+    expect(row.querySelectorAll(`[aria-label="${key}: ${name}"]`)).toHaveLength(1);
+  }
+  await click(`[aria-label="audioEditor: ${name}"]`);
+  expect(onEdit.mock.calls).toEqual([['vocals']]);
+  expect(onDownload).not.toHaveBeenCalled();
+  await click(`[aria-label="stemMixSave: ${name}"]`);
+  expect(onDownload.mock.calls).toEqual([['vocals']]);
+  expect(onEdit).toHaveBeenCalledOnce();
+});
+
+it('omits saving without a callback and disables empty, silent and externally blocked mixes', async () => {
+  expect(saveButton()).toBeUndefined();
+  expect(host.textContent).toContain('stemMixNote');
+  const save = vi.fn(async () => {});
+  await renderSave(save, []);
+  expect(host.textContent).not.toContain('stemMixNote');
+  expect(host.textContent).toContain('The original and individual stem files stay unchanged.');
+  expect(saveButton()?.disabled).toBe(true);
+  expect(host.textContent).toContain('Separate the song');
+  await renderSave(save, stems, '/mix.wav', true);
+  expect(saveButton()?.disabled).toBe(true);
+  await renderSave(save);
+  await click('[aria-label="stemMixSolo: vocals"]');
+  await click('[aria-label="stemMixMute: vocals"]');
+  expect(saveButton()?.disabled).toBe(true);
+  expect(host.textContent).toContain('Make at least one stem audible');
+  await renderSave(save, ['drums']);
+  expect(saveButton()?.disabled).toBe(false);
+  await setSlider('stemMixVolume: drums', 0);
+  expect(saveButton()?.disabled).toBe(true);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('saves all current gains and pans without loop bounds or playback', async () => {
+  const save = vi.fn(async () => {});
+  await renderSave(save);
+  await click('button[aria-pressed="false"]');
+  for (const stem of ['vocals', 'drums', 'bass', 'piano']) await click(`[aria-label="stemMixSolo: ${stem}"]`);
+  await click('[aria-label="stemMixMute: bass"]');
+  await setSlider('stemMixVolume: vocals', 2);
+  await setSlider('stemMixVolume: drums', 0.37);
+  await setSlider('stemMixVolume: piano', 0);
+  await setSlider('stemMixPan: vocals', -1);
+  await setSlider('stemMixPan: drums', 1);
+  await setSlider('stemMixPan: bass', -0.42);
+  await act(async () => { saveButton()!.click(); });
+  expect(save.mock.calls).toEqual([[{
+    levels: { vocals: 2, drums: 0.37, bass: 0, guitar: 0, piano: 0, other: 0 },
+    pans: { vocals: -1, drums: 1, bass: -0.42, guitar: 0, piano: 0, other: 0 },
+  }]]);
+  expect(AudioContext).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('keeps the save locked during edits and confirms only the submitted balance', async () => {
+  let finish!: () => void;
+  const save = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  await renderSave(save);
+  await act(async () => { saveButton()!.click(); });
+  await setSlider('stemMixVolume: vocals', 0.4);
+  expect(saveButton()!.disabled).toBe(true);
+  await act(async () => { saveButton()!.click(); });
+  expect(save).toHaveBeenCalledOnce();
+  await act(async () => { finish(); });
+  expect(saveButton()!.disabled).toBe(false);
+  expect(host.querySelector('[role="status"]')).toBeNull();
+});
+
+it('keeps confirmation across polls and seeks but hides it for a different mix', async () => {
+  const save = vi.fn(async () => {});
+  await renderSave(save);
+  await act(async () => { saveButton()!.click(); });
+  await renderSave(save, [...stems]);
+  await seekHalfway();
+  expect(host.querySelector('[role="status"]')?.textContent).toBe('Mix saved as a new track.');
+  await setSlider('stemMixVolume: vocals', 0.6);
+  expect(host.querySelector('[role="status"]')).toBeNull();
+  await act(async () => { saveButton()!.click(); });
+  expect(host.querySelector('[role="status"]')).not.toBeNull();
+  await setSlider('stemMixPan: drums', -0.5);
+  expect(host.querySelector('[role="status"]')).toBeNull();
+});
+
+it('locks synchronous double clicks, reports errors and allows a successful retry', async () => {
+  let fail!: (error: Error) => void;
+  const save = vi.fn(async () => {}).mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject; }));
+  await renderSave(save);
+  const button = saveButton()!;
+  await act(async () => { button.click(); button.click(); });
+  expect(save).toHaveBeenCalledOnce();
+  expect(button.disabled).toBe(true);
+  await act(async () => { fail(new Error('disk full')); });
+  await click('[aria-label="stemMixMute: drums"]');
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not save the mix');
+  await click('[role="alert"] [aria-expanded="false"]');
+  expect(host.textContent).toContain('disk full');
+  await act(async () => { button.click(); });
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(host.querySelector('[role="status"]')?.textContent).toBe('Mix saved as a new track.');
+  await renderSave(save, ['bass']);
+  expect(host.querySelector('[role="status"]')).toBeNull();
+});
+
+it('ignores a pending save result after switching songs', async () => {
+  let finish!: () => void;
+  const save = () => new Promise<void>(resolve => { finish = resolve; });
+  await renderSave(save);
+  await act(async () => { saveButton()!.click(); });
+  await renderSave(save, stems, '/next.wav');
+  expect(saveButton()?.disabled).toBe(false);
+  await act(async () => { finish(); });
+  expect(host.querySelector('[role="status"]')).toBeNull();
+});
 
 it('decodes and starts all six stems at the same audio clock time and offset', async () => {
   expect(fetch).not.toHaveBeenCalled();
@@ -351,7 +518,11 @@ it('drops same-URL stems written by a completed run even if the library copy fai
   expect(context.sources.at(-1)?.buffer?.duration).toBe(13);
 });
 
-it('streams long stems and offers a seek bar without mounting the mix waveform', async () => {
+it.each([
+  ['en', 'The track is too long for exact mixing - stems play separately.'],
+  ['sl', 'Posnetek je predolg za natančno mešanje – steze se predvajajo ločeno.'],
+] as const)('streams long stems with a %s notice and a seek bar without mounting the mix waveform', async (locale, notice) => {
+  language = locale;
   extraSeconds = 690;
   expect(host.querySelector('[data-testid="stem-waveform"]')).toBeNull();
   await seekHalfway();
@@ -366,8 +537,7 @@ it('streams long stems and offers a seek bar without mounting the mix waveform',
   expect(host.querySelector('[data-testid="stem-waveform"]')).toBeNull();
   expect(host.querySelector<HTMLInputElement>('input[aria-label="position"]')?.value).toBe('0.5');
   expect(host.querySelector('[aria-label="stemMixPause"]')).not.toBeNull();
-  expect(host.querySelector('[role="status"]')?.textContent)
-    .toBe('The track is too long for exact mixing - stems play separately.');
+  expect(host.querySelector('[role="status"]')?.textContent).toBe(notice);
 });
 
 it('starts past a stalled short stem and plays it on a later seek', async () => {

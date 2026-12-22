@@ -25,6 +25,7 @@ pub fn muscriptor_id(size: &str) -> String {
 /// How long a start may take before the server answers `/health` (it loads no model at start).
 const READY_WITHIN: Duration = Duration::from_secs(60);
 const LAUNCH_HISTORY: usize = 4;
+const QWEN_ALIGNER_PATH: &str = "qwen3_asr.forced_aligner_path";
 
 pub fn build_for(choice: &str) -> Result<Build> {
     build_for_with_plan(choice, crate::cached_tool_gpu)
@@ -299,6 +300,20 @@ impl Acpp {
         let complete = |path: &Path| path.is_file() || ["config.json", "model.safetensors"].iter().all(|file| path.join(file).is_file());
         let known = self.known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut models: Vec<ModelEntry> = known.iter().filter(|model| {
+            if model.id == "qwen3-asr-06b-q8" && model.family == "qwen3_asr" {
+                let Some(aligner) = model.session_options.get(QWEN_ALIGNER_PATH).and_then(Value::as_str) else {
+                    return false;
+                };
+                let aligner = Path::new(aligner);
+                let nonempty_gguf = |path: &Path| {
+                    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                        && path.metadata().is_ok_and(|file| file.is_file() && file.len() > 0)
+                };
+                return aligner.is_absolute()
+                    && nonempty_gguf(&model.path)
+                    && nonempty_gguf(aligner)
+                    && matches!(same_file::is_same_file(&model.path, aligner), Ok(false));
+            }
             crate::audio_cpp_music::registered_model_ready(model)
                 .unwrap_or_else(|| complete(&model.path))
         }).cloned().collect();
@@ -810,7 +825,17 @@ pub fn describe(error: &AcppError) -> String {
 /// one once the runs on it have ended; a server under work is never replaced. `stop` is asked every tenth of a second,
 /// while the run waits for the server too. The run counts from the moment its server is chosen.
 pub fn run(acpp: &Acpp, build: Build, model: ModelEntry, request: Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Value> {
-    run_with(acpp, build, model, stop, |server, id, cancel| server.run_task(id, request, cancel))
+    let id = model.id.clone();
+    acpp.with_server(build, model, stop, |server| run_claimed(server, &id, request, stop))
+}
+
+pub(super) fn run_claimed(
+    server: &Server,
+    id: &str,
+    request: Value,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Value> {
+    run_with(server, id, stop, |cancel| server.run_task(id, request, cancel))
 }
 
 /// [`run`] through the server's stream: the artifacts of each event go to `on_event` as the model produces them; the
@@ -823,47 +848,45 @@ pub fn run_stream(
     stop: &(dyn Fn() -> bool + Sync),
     on_event: &mut dyn FnMut(&[acpp_server::TaskArtifact]),
 ) -> Result<Value> {
-    run_with(acpp, build, model, stop, |server, id, cancel| server.run_task_stream(id, request, cancel, on_event))
+    let id = model.id.clone();
+    acpp.with_server(build, model, stop, |server| {
+        run_with(server, &id, stop, |cancel| server.run_task_stream(&id, request, cancel, on_event))
+    })
 }
 
 fn run_with(
-    acpp: &Acpp,
-    build: Build,
-    model: ModelEntry,
+    server: &Server,
+    id: &str,
     stop: &(dyn Fn() -> bool + Sync),
-    task: impl FnOnce(&Server, &str, &AtomicBool) -> std::result::Result<Value, AcppError>,
+    task: impl FnOnce(&AtomicBool) -> std::result::Result<Value, AcppError>,
 ) -> Result<Value> {
-    let id = model.id.clone();
-    acpp.with_server(build, model, stop, |server| {
-        let id = id.as_str();
-        let cancel = AtomicBool::new(false);
-        let finished = AtomicBool::new(false);
-        let answer = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !finished.load(Ordering::SeqCst) {
-                    if stop() {
-                        cancel.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+    let cancel = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let answer = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::SeqCst) {
+                if stop() {
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
                 }
-            });
-            let answer = task(server, id, &cancel);
-            finished.store(true, Ordering::SeqCst);
-            answer
-        });
-        match answer {
-            Ok(result) => Ok(result),
-            Err(AcppError::Cancelled) => bail!("stopped"),
-            Err(error) => {
-                let message = match server.check_alive() {
-                    Ok(()) => describe(&error),
-                    Err(process) => format!("{}; request failed: {}", describe(&process), describe(&error)),
-                };
-                Err(anyhow!("audio.cpp's {id}: {message}"))
+                std::thread::sleep(Duration::from_millis(100));
             }
+        });
+        let answer = task(&cancel);
+        finished.store(true, Ordering::SeqCst);
+        answer
+    });
+    match answer {
+        Ok(result) => Ok(result),
+        Err(AcppError::Cancelled) => bail!("stopped"),
+        Err(error) => {
+            let message = match server.check_alive() {
+                Ok(()) => describe(&error),
+                Err(process) => format!("{}; request failed: {}", describe(&process), describe(&error)),
+            };
+            Err(anyhow!("audio.cpp's {id}: {message}"))
         }
-    })
+    }
 }
 
 /// The server running on a backend, as a run about to start sees it.
@@ -942,6 +965,86 @@ impl Drop for Work<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qwen_pair_entry(root: &Path) -> ModelEntry {
+        ModelEntry {
+            id: "qwen3-asr-06b-q8".into(),
+            family: "qwen3_asr".into(),
+            path: root.join("asr.gguf"),
+            task: "asr".into(),
+            mode: acpp_server::Mode::Offline,
+            load_options: Default::default(),
+            session_options: Default::default(),
+            default_request_options: Default::default(),
+            busy_timeout_ms: None,
+            output_rate: None,
+        }
+    }
+
+    #[test]
+    fn qwen_pair_requires_an_explicit_absolute_aligner_path() {
+        let root = tempfile::tempdir().unwrap();
+        let acpp = Acpp::new(root.path());
+        let mut model = qwen_pair_entry(root.path());
+        fs::write(&model.path, b"asr").unwrap();
+        fs::write(root.path().join("aligner.gguf"), b"aligner").unwrap();
+        acpp.register(model.clone());
+        assert!(acpp.models_on_disk().is_empty());
+        for invalid in [Value::Bool(true), Value::from(""), Value::from("aligner.gguf")] {
+            model.session_options.insert(QWEN_ALIGNER_PATH.into(), invalid);
+            acpp.register(model.clone());
+            assert!(acpp.models_on_disk().is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen_pair_requires_two_distinct_nonempty_gguf_files() {
+        let root = tempfile::tempdir().unwrap();
+        let acpp = Acpp::new(root.path());
+        let mut model = qwen_pair_entry(root.path());
+        let aligner = root.path().join("aligner.gguf");
+        fs::write(&model.path, b"asr").unwrap();
+        let directory = root.path().join("directory.gguf");
+        fs::create_dir(&directory).unwrap();
+        let other = root.path().join("other.bin");
+        fs::write(&other, b"other").unwrap();
+        let alias = root.path().join("alias.gguf");
+        fs::hard_link(&model.path, &alias).unwrap();
+        for invalid in [&model.path, &alias, &directory, &other] {
+            model.session_options.insert(QWEN_ALIGNER_PATH.into(), serde_json::json!(invalid));
+            acpp.register(model.clone());
+            assert!(acpp.models_on_disk().is_empty(), "{}", invalid.display());
+        }
+        model.session_options.insert(QWEN_ALIGNER_PATH.into(), serde_json::json!(aligner));
+        acpp.register(model.clone());
+        fs::write(&aligner, b"").unwrap();
+        assert!(acpp.models_on_disk().is_empty());
+        fs::write(&aligner, b"aligner").unwrap();
+        fs::write(&model.path, b"").unwrap();
+        assert!(acpp.models_on_disk().is_empty());
+    }
+
+    #[test]
+    fn qwen_pair_rechecks_the_companion_without_hiding_other_qwen_models() {
+        let root = tempfile::tempdir().unwrap();
+        let acpp = Acpp::new(root.path());
+        let mut model = qwen_pair_entry(root.path());
+        let mut other = model.clone();
+        other.id = "qwen3-asr-other".into();
+        other.path = root.path().join("other.gguf");
+        fs::write(&other.path, b"other").unwrap();
+        acpp.register(other.clone());
+
+        let aligner = root.path().join("aligner.gguf");
+        model.session_options.insert(QWEN_ALIGNER_PATH.into(), serde_json::json!(aligner));
+        fs::write(&model.path, b"asr").unwrap();
+        acpp.register(model.clone());
+        assert_eq!(acpp.models_on_disk(), [other.clone()]);
+        fs::write(&aligner, b"aligner").unwrap();
+        assert_eq!(acpp.models_on_disk(), [model, other.clone()]);
+        fs::remove_file(&aligner).unwrap();
+        assert_eq!(acpp.models_on_disk(), [other]);
+    }
 
     #[cfg(target_os = "linux")]
     const SYSTEM_LIBRARIES: &str = "/opt/yue-acpp-test/lib";

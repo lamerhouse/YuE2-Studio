@@ -3,7 +3,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DjMode } from './DjMode';
 import { I18nProvider } from '../../context/I18nContext';
+import { djStrings } from '../../i18n/dj';
 import { apiUrl } from '../../services/apiBase';
+import { readDjNativeStems } from '../../services/djSeparation';
 import { djModeOn, queueDjLoad, rememberDjDecks, setDjModeOn, takeDjLoad } from '../../services/djMode';
 import type { Song } from '../../types';
 
@@ -65,7 +67,7 @@ describe('DJ deck requests', () => {
     title: `${currentSong.title} · vocals`,
     audioUrl: apiUrl(`/v1/library/songs/${currentSong.id}/stems/vocals`),
   };
-  const view = (library: Song[], initialSong = currentSong) => (
+  const view = (library: Song[], initialSong: Song | null = currentSong) => (
     <I18nProvider><DjMode library={library} playlists={[]} initialSong={initialSong} onClose={() => setDjModeOn(false)} /></I18nProvider>
   );
   let root: Root;
@@ -105,7 +107,10 @@ describe('DJ deck requests', () => {
       deck.load.mockClear();
       deck.seek.mockClear();
       deck.toggle.mockClear();
-      deck.attachNativeStems.mockClear();
+      deck.attachNativeStems.mockReset().mockImplementation(async (songId: string, names: string[], force?: boolean) => {
+        if (force && !(await readDjNativeStems(songId, names)).length) return 'stale';
+        return 'attached';
+      });
     }
     probeNativeStem.mockReset().mockResolvedValue(new Response(null, { status: 200 }));
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -121,7 +126,129 @@ describe('DJ deck requests', () => {
     setDjModeOn(false);
     rememberDjDecks({});
     takeDjLoad();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  const completedRun = { song_id: currentSong.id, started_ms: 42, done: true, stems: ['strings', 'keys'] };
+  const pollRun = (files: () => Promise<Response>) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const status = vi.fn(async () => Response.json({ run: completedRun }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/v1/separation/status') return status();
+      if (url === '/v1/library/songs/current/stems') return files();
+      return Response.json({ stems: ['vocals'] });
+    }));
+    return status;
+  };
+
+  it.each([
+    { first: 'initial', valid: false }, { first: 'forced', valid: false },
+    { first: 'initial', valid: true }, { first: 'forced', valid: true },
+  ])('uses initial disk stems only for stale runs ($first first, valid: $valid)', async ({ first, valid }) => {
+    const initialNames = ['strings', 'vocals'];
+    let finishInitial!: (response: Response) => void;
+    let finishForced!: (response: Response) => void;
+    const files = vi.fn()
+      .mockReturnValueOnce(new Promise(resolve => { finishInitial = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishForced = resolve; }));
+    const status = pollRun(files);
+    await act(async () => root.render(view([currentSong])));
+    expect(files).toHaveBeenCalledTimes(2);
+    const initial = () => finishInitial(Response.json({ stems: initialNames }));
+    const forced = () => finishForced(Response.json({ stems: valid ? completedRun.stems : initialNames, run: completedRun }));
+    await act(async () => first === 'initial' ? initial() : forced());
+    expect(deckA.attachNativeStems).toHaveBeenCalledTimes(1);
+    await act(async () => first === 'initial' ? forced() : initial());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(deckA.attachNativeStems.mock.calls).toEqual([
+      [currentSong.id, completedRun.stems, true, completedRun.started_ms],
+      ...valid ? [] : [[currentSong.id, initialNames]],
+    ]);
+  });
+
+  it.each(['initial first', 'forced first', 'initial failed', 'after retry'])(
+    'keeps the forced retry while accepting available initial stems (%s)', async order => {
+      let finishInitial!: (response: Response) => void;
+      let failForced!: (error: Error) => void;
+      const files = vi.fn()
+        .mockReturnValueOnce(new Promise(resolve => { finishInitial = resolve; }))
+        .mockReturnValueOnce(new Promise((_, reject) => { failForced = reject; }))
+        .mockResolvedValueOnce(Response.json({ stems: completedRun.stems, run: completedRun }));
+      pollRun(files);
+      await act(async () => root.render(view([currentSong])));
+      const disk = ['vocals', 'strings'];
+      const initial = () => finishInitial(order === 'initial failed'
+        ? Response.json({ error: 'Initial failure' }, { status: 500 })
+        : Response.json({ stems: disk }));
+      if (order === 'initial first') await act(async () => initial());
+      await act(async () => failForced(new Error('Forced failure')));
+      if (order === 'forced first' || order === 'initial failed') await act(async () => initial());
+
+      const forced = [currentSong.id, completedRun.stems, true, completedRun.started_ms];
+      const calls = [forced];
+      if (order === 'initial first' || order === 'forced first') calls.push([currentSong.id, disk]);
+      expect(deckA.attachNativeStems.mock.calls).toEqual(calls);
+      const controls = host.querySelector('[data-testid="dj-stems-A"]')!;
+      const details = controls.querySelector<HTMLButtonElement>('[role="alert"] button[aria-expanded="false"]')!;
+      await act(async () => details.click());
+      expect(controls.textContent).toContain('Forced failure');
+      const retry = [...controls.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Retry')!;
+      await act(async () => retry.click());
+      if (order === 'after retry') await act(async () => initial());
+      expect(controls.querySelector('[role="alert"]')).toBeNull();
+      expect(deckA.attachNativeStems.mock.calls).toEqual([...calls, forced]);
+      expect(files).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('retries only the failed deck with force and notifies the library once across both decks', async () => {
+    const disk = () => Response.json({ stems: completedRun.stems, run: completedRun });
+    const files = vi.fn(async () => disk())
+      .mockResolvedValueOnce(disk())
+      .mockResolvedValueOnce(disk())
+      .mockRejectedValueOnce(new Error('Temporary read failure'));
+    const status = pollRun(files);
+    status.mockResolvedValueOnce(Response.json({ run: null }));
+    const events = vi.spyOn(window, 'dispatchEvent');
+    await act(async () => root.render(view([currentSong])));
+    await act(async () => queueDjLoad(currentSong.id, 'B'));
+    // Both initial reads precede the first completed status.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    const controls = host.querySelector('[data-testid="dj-stems-A"]')!;
+    const details = controls.querySelector<HTMLButtonElement>('[role="alert"] button[aria-expanded="false"]')!;
+    await act(async () => details.click());
+    expect(controls.textContent).toContain('Temporary read failure');
+    const retry = [...controls.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Retry')!;
+    await act(async () => retry.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(controls.querySelector('[role="alert"]')).toBeNull();
+    const forced = [currentSong.id, completedRun.stems, true, completedRun.started_ms];
+    expect(deckA.attachNativeStems.mock.calls).toEqual([[currentSong.id, completedRun.stems], forced, forced]);
+    expect(deckB.attachNativeStems.mock.calls).toEqual([[currentSong.id, completedRun.stems], forced]);
+    expect(events.mock.calls.filter(([event]) => event.type === 'yue:library-changed')).toHaveLength(1);
+  });
+
+  it.each(['success', 'failure'])('notifies once and ignores verification %s after switching tracks', async outcome => {
+    const events = vi.spyOn(window, 'dispatchEvent');
+    let resolve!: (response: Response) => void;
+    let reject!: (error: Error) => void;
+    const files = vi.fn().mockResolvedValueOnce(Response.json({ stems: ['strings'] }))
+      .mockReturnValueOnce(new Promise((finish, fail) => { resolve = finish; reject = fail; }));
+    pollRun(files);
+    await act(async () => root.render(view([currentSong, requestedSong])));
+    expect(files).toHaveBeenCalledTimes(2);
+    await act(async () => queueDjLoad(requestedSong.id, 'A'));
+    await act(async () => {
+      if (outcome === 'success') resolve(Response.json({ stems: completedRun.stems, run: completedRun }));
+      else reject(new Error('Obsolete verification'));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(events.mock.calls.filter(([event]) => event.type === 'yue:library-changed')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="dj-stems-A"] [role="alert"]')).toBeNull();
+    expect(deckA.attachNativeStems).toHaveBeenLastCalledWith(requestedSong.id, ['vocals']);
   });
 
   it('loads the queued stem into B on both StrictMode setups without loading A', async () => {
@@ -206,12 +333,113 @@ describe('DJ deck requests', () => {
     expect(takeDjLoad()).toBeUndefined();
   });
 
-  it('loads the current song into A on ordinary entry', async () => {
-    const library = [currentSong];
-    await act(async () => root.render(view(library)));
+  it('shows a failed status check only after loading a deck and lets it retry', async () => {
+    const status = vi.fn()
+      .mockRejectedValueOnce(new Error('Status unavailable'))
+      .mockResolvedValueOnce(Response.json({ run: null }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/v1/separation/status') return status();
+      return Response.json({ stems: [] });
+    }));
+    await act(async () => root.render(view([currentSong], null)));
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.textContent).not.toContain('Could not separate into tracks.');
 
-    expect(deckA.load.mock.calls).toEqual([[currentSong, library]]);
+    await act(async () => queueDjLoad(currentSong.id, 'B'));
+    const alert = host.querySelector('[data-testid="dj-stems-B"] [role="alert"]')!;
+    const retry = [...alert.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Retry')!;
+    await act(async () => retry.click());
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('points empty decks to the library button only while the library is hidden', async () => {
+    await act(async () => root.render(view([], null)));
+    const toggle = host.querySelector<HTMLButtonElement>('header button[aria-controls]')!;
+    const decks = host.querySelectorAll('[data-testid="dj-deck-rack"] section');
+    expect(decks).toHaveLength(2);
+    const hint = 'Drop from your library below, or use LOAD A / B';
+    const checkEmptyHeaders = (subtitle: string) => {
+      decks.forEach((deck, index) => {
+        const lines = deck.querySelectorAll(':scope > div:first-child > div > div');
+        expect([...lines].map(line => line.textContent)).toEqual([djStrings.en.dragSong(index === 0 ? 'A' : 'B'), subtitle]);
+        for (const line of lines) {
+          expect(line.className).not.toContain('truncate');
+          expect(line.hasAttribute('title')).toBe(false);
+        }
+      });
+    };
+    checkEmptyHeaders(hint);
+    await act(async () => toggle.click());
+    checkEmptyHeaders('MY LIBRARY');
+    await act(async () => toggle.click());
+    checkEmptyHeaders(hint);
+  });
+
+  it('hides and restores the library without losing the search, selection or deck session', async () => {
+    vi.stubGlobal('innerWidth', 768);
+    const library = [currentSong, requestedSong];
+    await act(async () => root.render(view(library)));
+    const toggle = host.querySelector<HTMLButtonElement>('header button[aria-controls]')!;
+    const panel = host.querySelector<HTMLElement>(`#${toggle.getAttribute('aria-controls')}`)!;
+    const folders = panel.querySelector('nav')!;
+    const search = panel.querySelector<HTMLInputElement>('section input')!;
+    const inspector = panel.querySelector('aside')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(panel.hidden).toBe(false);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'Requested');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(panel.querySelectorAll('[role="group"]')).toHaveLength(1);
+    await selectInBrowser(requestedSong);
+    const row = panel.querySelector('[role="group"]')!;
+    const list = row.parentElement!;
+    list.scrollTop = 42;
+    const workspace = panel.closest<HTMLElement>('.overflow-y-auto')!;
+    workspace.scrollTop = 850;
+
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(panel.hidden).toBe(true);
+    expect(panel.hasAttribute('inert')).toBe(true);
+    expect(panel.classList.contains('grid')).toBe(false);
+    expect(host.contains(panel)).toBe(true);
+    // Simulate the browser clamping the outer scroll offset when the grid disappears.
+    workspace.scrollTop = 120;
+
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(panel.hidden).toBe(false);
+    expect(panel.hasAttribute('inert')).toBe(false);
+    expect(panel.classList.contains('grid')).toBe(true);
+    expect(panel.querySelector('nav')).toBe(folders);
+    expect(panel.querySelector('section input')).toBe(search);
+    expect(search.value).toBe('Requested');
+    expect(panel.querySelector('[role="group"]')).toBe(row);
+    expect(list.scrollTop).toBe(42);
+    expect(workspace.scrollTop).toBe(850);
+    expect(panel.querySelector('aside')).toBe(inspector);
+    expect(inspector.textContent).toContain(requestedSong.title);
+    expect(deckA.load).toHaveBeenCalledExactlyOnceWith(currentSong, library);
     expect(deckB.load).not.toHaveBeenCalled();
+    expect(disposeMixer).not.toHaveBeenCalled();
+  });
+
+  it('loads the current song into A on ordinary entry', async () => {
+    const song = { ...currentSong, title: 'Extended live recording from the summer festival', style: 'Ambient techno with strings and layered vocals' };
+    const library = [song];
+    await act(async () => root.render(view(library, song)));
+
+    expect(deckA.load.mock.calls).toEqual([[song, library]]);
+    expect(deckB.load).not.toHaveBeenCalled();
+    const lines = host.querySelectorAll<HTMLElement>('[aria-label="DJ deck A"] > div:first-child > div > div');
+    expect([...lines].map(line => line.textContent)).toEqual([song.title, song.style]);
+    for (const line of lines) {
+      expect(line.classList.contains('lg:truncate')).toBe(true);
+      expect(line.title).toBe(line.textContent);
+    }
   });
 
   it.each(['A', 'B'] as const)('restores deck %s by ID and position when the other deck is sent from the library', async side => {
@@ -309,21 +537,133 @@ describe('DJ deck requests', () => {
     expect(deckB.load).toHaveBeenCalledExactlyOnceWith(requestedSong, library);
   });
 
-  it('does not reuse a previous menu deck on ordinary entry or remember the ordinary initial track for a later first B', async () => {
-    const library = [currentSong, requestedSong];
-    await openFromMenu(requestedSong, 'B', library);
-    await closeToLibrary();
+  const openFromSidebar = async (library: Song[], initialSong = currentSong, strict = false) => {
     await act(async () => {
       setDjModeOn(true);
-      root.render(view(library));
+      const screen = view(library, initialSong);
+      root.render(strict ? <React.StrictMode>{screen}</React.StrictMode> : screen);
     });
-    expect(deckA.load).toHaveBeenCalledExactlyOnceWith(currentSong, library);
-    expect(deckB.load).toHaveBeenCalledTimes(1);
+  };
+  const advance = async (side: 'A' | 'B') => {
+    const seek = host.querySelector(`[aria-label="Seek deck ${side}"]`)!;
+    await act(async () => seek.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  };
+
+  it('restores both paused decks across sidebar visits and replaces only the next requested deck', async () => {
+    const next = { ...currentSong, id: 'next', title: 'Next', audioUrl: '/next.wav' };
+    const library = [currentSong, requestedSong, next];
+    await openFromMenu(currentSong, 'A', library);
+    await advance('A');
+    await closeToLibrary();
+    await openFromMenu(requestedSong, 'B', library);
+    await advance('B');
+    await advance('B');
+    await act(async () => playButton('B').click());
     await closeToLibrary();
 
+    await openFromSidebar(library, next, true);
+    expect(deckA.load.mock.calls.slice(2)).toEqual([[currentSong, library], [currentSong, library]]);
+    expect(deckB.load.mock.calls.slice(1)).toEqual([[requestedSong, library], [requestedSong, library]]);
+    expect(deckA.seek.mock.calls.slice(2)).toEqual([[5], [5]]);
+    expect(deckB.seek.mock.calls.slice(2)).toEqual([[10], [10]]);
+    expect(playButton('A').textContent?.trim()).toBe('PLAY');
+    expect(playButton('B').textContent?.trim()).toBe('PLAY');
+    expect(deckA.toggle).not.toHaveBeenCalled();
+    expect(deckB.toggle).toHaveBeenCalledTimes(1);
+    await advance('B');
+    await closeToLibrary();
+
+    await openFromSidebar(library, next);
+    expect(deckA.load).toHaveBeenCalledTimes(5);
+    expect(deckA.load).toHaveBeenLastCalledWith(currentSong, library);
+    expect(deckB.load).toHaveBeenCalledTimes(4);
+    expect(deckB.load).toHaveBeenLastCalledWith(requestedSong, library);
+    expect(host.querySelector('[aria-label="Seek deck B"]')?.getAttribute('aria-valuenow')).toBe('15');
+    await closeToLibrary();
+
+    await openFromMenu(next, 'A', library);
+    expect(deckA.load).toHaveBeenCalledTimes(6);
+    expect(deckA.load).toHaveBeenLastCalledWith(next, library);
+    expect(host.querySelector('[aria-label="Seek deck A"]')?.getAttribute('aria-valuenow')).toBe('0');
+    expect(deckB.seek).toHaveBeenLastCalledWith(15);
+    await act(async () => queueDjLoad(currentSong.id, 'A'));
+    expect(deckA.load).toHaveBeenLastCalledWith(currentSong, library);
+    expect(deckB.load).toHaveBeenCalledTimes(5);
+  });
+
+  it('keeps A empty when only B was loaded before sidebar entry', async () => {
+    const library = [currentSong, requestedSong];
     await openFromMenu(requestedSong, 'B', library);
+    await advance('B');
+    await closeToLibrary();
+    await openFromSidebar(library);
+    expect(deckA.load).not.toHaveBeenCalled();
+    expect(deckB.load.mock.calls).toEqual([[requestedSong, library], [requestedSong, library]]);
+    expect(deckB.seek.mock.calls).toEqual([[5], [5]]);
+  });
+
+  it('remembers the initial track from a fresh sidebar visit for a later B request', async () => {
+    const library = [currentSong, requestedSong];
+    await openFromSidebar(library);
+    expect(deckA.load).toHaveBeenCalledExactlyOnceWith(currentSong, library);
+    await advance('A');
+    await closeToLibrary();
+    await openFromMenu(requestedSong, 'B', library);
+    expect(deckA.load.mock.calls).toEqual([[currentSong, library], [currentSong, library]]);
+    expect(deckA.seek.mock.calls).toEqual([[5], [5]]);
+    expect(deckB.load).toHaveBeenCalledExactlyOnceWith(requestedSong, library);
+  });
+
+  it.each(['deleted', 'failed'])('does not substitute the current song for a %s sidebar snapshot', async state => {
+    await openFromSidebar([currentSong, requestedSong]);
+    await closeToLibrary();
+    const library: Song[] = [requestedSong];
+    if (state === 'failed') library.push({ ...currentSong, stage: 'failed' });
+    await openFromSidebar(library, requestedSong);
     expect(deckA.load).toHaveBeenCalledTimes(1);
-    expect(deckB.load).toHaveBeenCalledTimes(2);
+    expect(playButton('A').disabled).toBe(true);
+    await closeToLibrary();
+    await openFromSidebar(library, requestedSong);
+    expect(deckA.load).toHaveBeenLastCalledWith(requestedSong, library);
+  });
+
+  it('restores the player’s temporary stem and position after a fresh sidebar entry', async () => {
+    const library = [currentSong, requestedSong];
+    await openFromSidebar(library, nativeStem);
+    expect(deckA.load).toHaveBeenCalledExactlyOnceWith(nativeStem, library);
+    expect(probeNativeStem).not.toHaveBeenCalled();
+    await advance('A');
+    await closeToLibrary();
+
+    await openFromSidebar(library, requestedSong);
+    expect(probeNativeStem).toHaveBeenCalledExactlyOnceWith(nativeStem.audioUrl, expect.objectContaining({ method: 'HEAD' }));
+    expect(deckA.load).toHaveBeenCalledTimes(2);
+    expect(deckA.load).toHaveBeenLastCalledWith(expect.objectContaining({ id: nativeStem.id, audioUrl: nativeStem.audioUrl }), library);
+    expect(deckA.seek.mock.calls).toEqual([[5], [5]]);
+    expect(playButton('A').textContent?.trim()).toBe('PLAY');
+    expect(deckB.load).not.toHaveBeenCalled();
+  });
+
+  it('rechecks a temporary stem on each sidebar return without overriding a newer load', async () => {
+    const library = [currentSong, requestedSong];
+    await openFromMenu(nativeStem, 'A', library);
+    await advance('A');
+    await closeToLibrary();
+    await openFromSidebar(library);
+    expect(deckA.load).toHaveBeenCalledTimes(2);
+    expect(deckA.load).toHaveBeenLastCalledWith(expect.objectContaining({ id: nativeStem.id }), library);
+    expect(deckA.seek.mock.calls).toEqual([[5], [5]]);
+    await closeToLibrary();
+
+    let finish!: (response: Response) => void;
+    probeNativeStem.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await openFromSidebar(library);
+    expect(probeNativeStem).toHaveBeenCalledTimes(3);
+    await act(async () => queueDjLoad(requestedSong.id, 'A'));
+    await act(async () => finish(new Response(null, { status: 200 })));
+    expect(deckA.load).toHaveBeenCalledTimes(3);
+    expect(deckA.load).toHaveBeenLastCalledWith(requestedSong, library);
+    expect(deckA.seek).toHaveBeenCalledTimes(2);
   });
 
   it.each([

@@ -1,9 +1,54 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFORMER_STEMS } from './separationStems';
 import { cancelDjSeparation, djEngineReady, installDjSeparationEngine, readDjNativeStems, readDjSeparationStatus, startDjSeparation, type DjSeparationStatus } from './djSeparation';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('DJ native stem separation', () => {
+  it.each(['deformer_s', 'deformer_m'] as const)('requires explicit readiness for %s even when selected', engine => {
+    const status: DjSeparationStatus = {
+      engine, ready: true, settings: { runtime: 'auto', stems: [...DEFORMER_STEMS] }, run: null,
+    };
+    expect(djEngineReady(status, engine)).toBe(false);
+    const engines = { htdemucs: { ready: true }, roformer: { ready: true } };
+    for (const ready of [false, true]) {
+      status.engines = { ...engines, [engine]: { ready } };
+      expect(djEngineReady(status, engine)).toBe(ready);
+      expect(djEngineReady(status, engine === 'deformer_s' ? 'deformer_m' : 'deformer_s')).toBe(false);
+    }
+  });
+
+  it('requires literal SW readiness regardless of selection, settings or other engines', () => {
+    const status: DjSeparationStatus = {
+      engine: 'bs_roformer_sw', ready: true, run: null,
+      settings: { engine: 'bs_roformer_sw', runtime: 'auto', stems: [] },
+    };
+    expect(djEngineReady(status, 'bs_roformer_sw')).toBe(false);
+    status.engines = { htdemucs: { ready: true }, roformer: { ready: true } };
+    expect(djEngineReady(status, 'bs_roformer_sw')).toBe(false);
+    for (const ready of [false, null, 'true', 1]) {
+      Object.assign(status.engines, { bs_roformer_sw: { ready } });
+      expect(djEngineReady(status, 'bs_roformer_sw')).toBe(false);
+    }
+    status.engine = 'htdemucs';
+    status.ready = false;
+    status.engines.bs_roformer_sw = { ready: true };
+    expect(djEngineReady(status, 'bs_roformer_sw')).toBe(true);
+  });
+
+  it.each(['deformer_s', 'deformer_m', 'bs_roformer_sw'] as const)('installs and starts %s without writing settings', async engine => {
+    const fetcher = vi.fn(async (_url: string, _options?: RequestInit) => Response.json({ started: true }));
+    vi.stubGlobal('fetch', fetcher);
+    await installDjSeparationEngine(engine);
+    await startDjSeparation('song/a', engine);
+    expect(fetcher.mock.calls.map(([url, options]) => ({
+      url, method: options?.method, body: JSON.parse(String(options?.body)),
+    }))).toEqual([
+      { url: '/v1/separation/runtime/install', method: 'POST', body: { asset_id: engine } },
+      { url: '/v1/library/songs/song%2Fa/stems', method: 'POST', body: { engine } },
+    ]);
+  });
+
   it('reports engine-specific readiness without confusing the selected engine with the other', () => {
     const status = {
       ready: false, engine: 'roformer', settings: { runtime: 'auto', stems: ['vocals', 'instrumental'] },
@@ -38,6 +83,46 @@ describe('DJ native stem separation', () => {
   it('avoids mixing stems left by different engines after restart', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({
       stems: ['vocals', 'drums', 'bass', 'instrumental'], run: null,
+    })));
+    expect(await readDjNativeStems('song-a')).toEqual([]);
+  });
+
+  it('accepts the six SW stems in run order but rejects a mix with instrumental', async () => {
+    const stems = ['bass', 'drums', 'other', 'vocals', 'guitar', 'piano'];
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      stems: ['instrumental', ...stems].reverse(),
+      run: { song_id: 'song-a', done: true, stems },
+    })));
+    expect(await readDjNativeStems('song-a', stems)).toEqual(stems);
+    expect(await readDjNativeStems('song-a', [...stems, 'instrumental'])).toEqual([]);
+  });
+
+  it('selects a completed DeFormer run in reported order despite leftover files', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      stems: ['instrumental', 'other', 'guitar', ...DEFORMER_STEMS].reverse(),
+      run: { song_id: 'song-a', done: true, stems: [...DEFORMER_STEMS, 'keys'] },
+    })));
+    expect(await readDjNativeStems('song-a')).toEqual(DEFORMER_STEMS);
+  });
+
+  it.each([
+    ['vocals', 'instrumental'],
+    ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'],
+    ['sfx', 'drums', 'sitar'],
+    [...DEFORMER_STEMS],
+  ].map(stems => ({ stems })))('keeps a compatible disk set without a run: $stems', async ({ stems }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ stems: [...stems, '../keys', stems[0], 'unknown'] })));
+    expect(await readDjNativeStems('song-a')).toEqual(stems);
+  });
+
+  it.each([
+    { done: false }, { done: 'true' }, { error: 'failed' }, { code: 'cancelled' },
+    { song_id: 'song-b' }, { stems: ['vocals', 'keys'] }, { stems: ['guitar', 'strings'] },
+    { stems: null }, { stems: 'strings' }, { stems: [] }, { stems: ['strings', '../vocals'] },
+  ])('does not use an invalid global run to resolve mixed files: %j', async overrides => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      stems: ['vocals', 'strings', 'guitar'],
+      run: { song_id: 'song-a', done: true, stems: ['strings'], ...overrides },
     })));
     expect(await readDjNativeStems('song-a')).toEqual([]);
   });

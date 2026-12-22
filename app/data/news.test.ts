@@ -2,7 +2,7 @@ import { assert, expect, it } from 'vitest';
 import { translations } from '../i18n/translations';
 import news from './news.json';
 
-const languages = ['en', 'ru', 'zh', 'ja', 'ko', 'pt', 'hu', 'de', 'sl'] as const;
+const languages = ['en', 'ru', 'zh', 'ja', 'ko', 'pt', 'hu', 'de', 'sl', 'it'] as const;
 const supportUrl = 'https://timoncool.github.io/YuE2-Studio/donate.html';
 
 it('uses unique IDs for bundled news', () => {
@@ -19,6 +19,7 @@ it.each([
   ['hu', 'Kb.', 'Legfeljebb'],
   ['de', 'Etwa', 'Höchstens'],
   ['sl', 'Približno', 'Največ'],
+  ['it', 'Circa', 'Al massimo'],
 ] as const)('names the navigation and ACE Flash duration controls in %s', (language, target, limit) => {
   const item = news.find(entry => entry.id === 'yue2-studio-6-1-0');
   assert(item);

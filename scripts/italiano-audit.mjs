@@ -220,7 +220,12 @@ for (const path of sourceFiles(app)) {
 }
 if (refDir) rmSync(refDir, { recursive: true, force: true });
 
-const { flat, maps } = report;
+// ---------- news and release notes (app/data/news.json, also shown on the update screen) ----------
+
+report.news = JSON.parse(readFileSync(join(app, 'data', 'news.json'), 'utf8'))
+  .flatMap(item => ['title', 'body'].filter(field => item[field]?.en && !item[field].it?.trim()).map(field => `${item.id}.${field}`));
+
+const { flat, maps, news } = report;
 const lines = [];
 const section = (title, items, format) => {
   if (!items.length) return;
@@ -233,8 +238,9 @@ section('Chiavi il cui inglese è cambiato (rivedere l\'italiano)', flat.changed
 section('Mappe per lingua senza "it"', maps.missing, item => item.where);
 section('Mappe con "it" incompleto', maps.missingKeys, item => `${item.where}: ${item.keys.join(', ')}`);
 section('Mappe il cui inglese è cambiato (rivedere l\'italiano)', maps.changed, item => item.where);
+section('Notizie senza italiano in app/data/news.json', news, item => item);
 
-const missing = flat.missing.length + flat.extra.length + maps.missing.length + maps.missingKeys.length;
+const missing = flat.missing.length + flat.extra.length + maps.missing.length + maps.missingKeys.length + news.length;
 const review = flat.changed.length + maps.changed.length;
 lines.push(`\nItaliano: ${missing} mancanze, ${review} da rivedere${since ? '' : ' (usa --since <ref> per controllare le frasi cambiate)'}.`);
 console.log(lines.join('\n'));

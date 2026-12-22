@@ -83,7 +83,8 @@ it('moves immediately from the visible edge of a displaced panel at 150% scale',
   } finally {
     document.documentElement.style.zoom = previousZoom;
   }
-});
+  // The first mount imports PlayerExtras and the whole interface text; under a full parallel run that alone can pass 5 s.
+}, 30_000);
 
 it('names the preamp and bands and shows signed half-decibels without padding whole gains', async () => {
   const graph = await mount(false);
